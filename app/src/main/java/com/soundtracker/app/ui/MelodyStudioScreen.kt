@@ -1348,7 +1348,7 @@ private fun SustainDurationInputDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "直接输入松开琴键后的自然延音衰减时长（如 0.350、0.850、1.500 秒），全部 9 种乐器均按该时长平滑自然消失：",
+                    text = "直接输入松开琴键后的自然延音衰减时长（如 0.350、0.850、1.500 秒），全部 ${StudioInstrument.entries.size} 种乐器均按该时长平滑自然消失：",
                     fontSize = 12.sp,
                     color = TextSecondary
                 )
