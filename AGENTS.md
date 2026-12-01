@@ -39,7 +39,7 @@
 ### 3. 乐器打谱与五线谱工坊（`melody/` + `ui/MelodyStudioScreen.kt` + `cpp/melody_synth.cpp`）
 - `melody/MelodyModels.kt`：
   - 统一高精度符号时间轴：`TICKS_PER_BEAT = 240`（四分音符），`TICKS_PER_STEP = 60`（十六分音符）。
-  - 核心数据结构：`StudioInstrument`（9 种精选采样乐器）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
+  - 核心数据结构：`StudioInstrument`（11 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
 - `melody/MelodyKeySignature.kt`：完整五度圈大小调（`-7♭ ~ 0 ~ +7♯`）、中途转调事件 `ScoreKeySignatureEvent`，以及小节内临时升降还原号（`♯ / ♭ / ♮`）推导状态机。
 - `melody/MelodyChords.kt`：谱表上方字母和弦标记 `ScoreChordSymbol`、跟随当前生效调号（含中途转调）的顺阶三和弦/顺阶七和弦智能推荐器、通用字母和弦文本解析器（`parseChordSymbol`，支持升降根音、大小七/属七/减七/半减七/挂留/加九/扩展音与 `/Bass` 斜杠转位）及 `G2~E4` 温暖伴奏声部排布器。
 - `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `MelodyExpressionCompiler`**（将谱面音符、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听与离线 WAV 导出）。
@@ -155,3 +155,6 @@ ADB="$ANDROID_HOME/platform-tools/adb"
    - **防回归**：
      - 步进打谱栏中的 8 种音符时值按钮仅渲染清晰的五线谱音符矢量图标（全/二分/四分/八分/十六分及附点图标）并保持易点击宽度，**不要在每个音符图标旁重复写“四分音符/附点八分音符”等汉字**以免窄屏频繁横滑；文字标签仅保留给 `休止符`、`延音连线⌒`、`乐句连线⌢`、`记号·表情`、`+和弦标记`、`同拍叠音` 等高频功能胶囊。
      - 乐器打谱主界面保持「单行统一顶栏 + 五线谱画布 + 拇指控制坞 + 极简琴键顶条」四层清爽结构；低频设置（谱面视图切换、大谱表开关、和弦显示/发声开关、混响、延音秒数、Swing、循环、双排键盘与路由、键宽重置、防误触、示例曲与清空）统一收纳在顶栏 `⚙️ 设置`（`MelodyStudioSettingsDialog`）二级面板中，后续新增低频偏好项也应优先放入该面板而非平铺到主界面。
+8. **【自然衰减乐器 `noteOff` 失效与空拍嗡嗡拖尾坑】`isVoiceReleasable` 误杀打击/弹拨乐器 & 纯正弦尾音合唱拍频**：
+   - **根因**：`GeneralUser GS` 中钢琴、电钢、钢片琴、贝斯、吉他、竖琴、八音盒、马林巴的 SF2 `sustainVolEnv` 天生为 `960~1000`（`ampenv.sustain <= 0.0001f`），起音即进入 `TSF_SEGMENT_DECAY`。若 `isVoiceReleasable()` 盲目排除 `segment == DECAY && sustain <= 0.0001f`，会导致松键、空拍休止符与跳音（Staccato）的 `noteOff` 全部失效，长循环采样（如钢片琴 5~8.8s 纯正弦尾音）持续叠音嗡嗡作响；此外纯正弦钟声叠加 LFO 合唱也会产生低频拍频。
+   - **防回归**：`melody_synth.cpp` 中的 `isVoiceReleasable()` 必须仅对原始持续音区（`v->region->ampenv.sustain > 0.01f`，如弦乐/长笛/萨克斯）才将 `DECAY + sustain<=0.0001f` 视为已释放；新增类似钢片琴的打击乐 SF2 Preset 时，必须在 `prepareLoadedSoundFontPresets` 校准合理的自然衰减与毛毡制音释放时长，并避免给纯钟声/木琴类音色叠加 LFO 合唱。

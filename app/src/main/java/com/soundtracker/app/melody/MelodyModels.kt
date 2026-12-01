@@ -186,6 +186,17 @@ enum class StudioInstrument(
         defaultReverb = 0.38f,
         chorusDepth = 0.08f
     ),
+    CELESTA(
+        displayName = "钢片琴",
+        shortName = "钢片琴",
+        subtitle = "晶莹梦幻交响钢片琴 · 清澈温润钟声，适合童话旋律与高音点缀",
+        bank = 0,
+        presetNumber = 8,
+        defaultOctave = 5,
+        gainDb = 2.6f,
+        defaultReverb = 0.30f,
+        chorusDepth = 0.00f
+    ),
     MUSIC_BOX(
         displayName = "八音盒",
         shortName = "八音盒",
@@ -854,13 +865,14 @@ data class MelodyStudioUiState(
 
     /**
      * Selects which synth slot (`0` or `1`) plays above-staff chord symbols (`ScoreChordSymbol`),
-     * avoiding 4-voice chord clusters on Bass or monophonic wind/music-box leads whenever a
-     * polyphonic chordal instrument (Piano / EP / Guitar / Harp / Strings / Marimba) is available.
+     * avoiding low `G2..E4` chord clusters on Bass or high-register wind/bell leads whenever a
+     * full-range polyphonic chordal instrument (Piano / EP / Guitar / Harp / Strings / Marimba) is available.
      */
     fun resolveChordAccompanimentSlot(): Int {
         fun isLeadOrBass(inst: StudioInstrument): Boolean =
             inst == StudioInstrument.SOLO_FLUTE ||
                 inst == StudioInstrument.ALTO_SAX ||
+                inst == StudioInstrument.CELESTA ||
                 inst == StudioInstrument.MUSIC_BOX ||
                 inst == StudioInstrument.FINGERED_BASS
 

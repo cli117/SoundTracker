@@ -16,6 +16,7 @@ namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kPi = 3.14159265358979323846f;
+constexpr int kCelestaPreset = 8;
 constexpr int kFingeredBassPreset = 33;
 constexpr int kStringsEnsemblePreset = 48;
 
@@ -40,6 +41,10 @@ inline bool isFingeredBassProfile(const InstrumentFxProfile& prof) {
     return prof.presetNumber == kFingeredBassPreset;
 }
 
+inline bool isCelestaProfile(const InstrumentFxProfile& prof) {
+    return prof.presetNumber == kCelestaPreset;
+}
+
 inline float resolveStringsReleaseSec(bool sustainOn, float sustainDurationSec) {
     if (!sustainOn) {
         // tsf.h decays to -80.1 dB over `release` seconds (-20 dB audible tail ~= 0.25 * release -> ~365ms).
@@ -53,10 +58,20 @@ inline float resolveStringsReleaseSec(bool sustainOn, float sustainDurationSec) 
 }
 
 inline bool isVoiceReleasable(const struct tsf_voice* v) {
-    return v &&
-           v->playingPreset != -1 &&
-           v->ampenv.segment < TSF_SEGMENT_RELEASE &&
-           !(v->ampenv.segment == TSF_SEGMENT_DECAY && v->ampenv.parameters.sustain <= 0.0001f);
+    if (!v || v->playingPreset == -1 || v->ampenv.segment >= TSF_SEGMENT_RELEASE) {
+        return false;
+    }
+    // Only treat DECAY-to-zero as "already released" for sustaining presets (e.g. Strings/Flute/Sax
+    // whose SF2 region has `sustain > 0.01f` and `applySmoothVoiceRelease` rewrote sustain=0 during
+    // attack/delay). Struck/plucked presets (Piano, Celesta, Harp, Guitar, Bass, EP, Music Box,
+    // Marimba) naturally have `region->ampenv.sustain <= 0.0001f` from sample 0 and MUST remain
+    // releasable on note-off, rests, and staccato!
+    if (v->ampenv.segment == TSF_SEGMENT_DECAY &&
+        v->ampenv.parameters.sustain <= 0.0001f &&
+        v->region && v->region->ampenv.sustain > 0.01f) {
+        return false;
+    }
+    return true;
 }
 
 std::mutex gSfMutex;
@@ -117,6 +132,16 @@ void prepareLoadedSoundFontPresets(tsf* sf) {
                     reg.modenv.attack = 0.0f;
                     reg.modenv.sustain = 0.0f;
                 }
+            }
+        } else if (sf->presets[p].preset == kCelestaPreset && sf->presets[p].regions) {
+            // Calibrate GeneralUser GS Celeste (Preset 8) to authentic concert celesta acoustics:
+            // real steel bars decay naturally in ~2.0..3.4s while held (instead of 5..8.8s pure-sine loop),
+            // and felt dampers cleanly stop the bar in ~0.26..0.38s on key release / rests when sustain is OFF
+            // (instead of 2.2..3.5s ringing bleed into empty beats). Sustain pedal ON still uses `sustainDurationSec`.
+            for (int r = 0; r < sf->presets[p].regionNum; ++r) {
+                struct tsf_region& reg = sf->presets[p].regions[r];
+                reg.ampenv.decay = std::clamp(reg.ampenv.decay * 0.38f, 1.85f, 3.35f);
+                reg.ampenv.release = std::clamp(reg.ampenv.release * 0.11f, 0.25f, 0.38f);
             }
         }
     }
@@ -1355,7 +1380,8 @@ static bool triggerExpressiveChannelNoteOn(
         : 0.0f;
 
     const bool isBass = !isStrings && isFingeredBassProfile(prof);
-    if (f->voices && !isStrings && (extraDb > 0.0f || isBass)) {
+    const bool isCelesta = !isStrings && isCelestaProfile(prof);
+    if (f->voices && !isStrings && (extraDb > 0.0f || isBass || isCelesta)) {
         const bool crisp = (flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 ||
                            rawVelocity > 1.01f;
         const float velFilterScale = std::clamp(
@@ -1363,6 +1389,22 @@ static bool triggerExpressiveChannelNoteOn(
             0.26f,
             1.0f
         );
+        // Restore GeneralUser GS Celeste (Preset 8) velocity-to-lowpass warmth (`imod` -3000 cents)
+        // ignored by TinySoundFont, while keeping upper-octave fundamentals crystal clear.
+        float celestaFcNorm = 1.0f;
+        if (isCelesta && !crisp) {
+            const float celestaFcCents = 13500.0f - 3000.0f * (1.0f - midiVel);
+            if (celestaFcCents < 13490.0f) {
+                const float rawFcHz = 8.1757989156f * std::pow(2.0f, celestaFcCents / 1200.0f);
+                const float noteFreqHz = 440.0f * std::pow(2.0f, (static_cast<float>(key) - 69.0f) / 12.0f);
+                const float safeFcHz = std::max(rawFcHz, noteFreqHz * 2.1f);
+                celestaFcNorm = std::clamp(
+                    safeFcHz / std::max(8000.0f, f->outSampleRate),
+                    0.005f,
+                    0.500f
+                );
+            }
+        }
         struct tsf_voice *v = f->voices, *vEnd = v + f->voiceNum;
         for (; v != vEnd; ++v) {
             if (v->playingPreset != -1 &&
@@ -1384,6 +1426,14 @@ static bool triggerExpressiveChannelNoteOn(
                         0.499f
                     );
                     tsf_voice_lowpass_setup(&v->lowpass, fcNorm);
+                } else if (isCelesta) {
+                    v->lowpass.QInv = 1.0;
+                    v->lowpass.z1 = 0.0;
+                    v->lowpass.z2 = 0.0;
+                    v->lowpass.active = (celestaFcNorm < 0.499f) ? TSF_TRUE : TSF_FALSE;
+                    if (v->lowpass.active) {
+                        tsf_voice_lowpass_setup(&v->lowpass, celestaFcNorm);
+                    }
                 }
             }
         }
