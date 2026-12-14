@@ -9,6 +9,162 @@ import kotlin.math.roundToLong
 const val MAX_ARRANGER_TRACKS = 10
 const val MIN_CLIP_DURATION_MS = 300L
 const val ARRANGER_SAMPLE_RATE = 44100
+const val DEFAULT_CLIP_FADE_MS = 2_000L
+const val FADE_ADJUST_STEP_MS = 100L
+const val MAX_FADE_SLIDER_MS = 10_000L
+const val DEFAULT_ARRANGER_PROJECT_TITLE = "未命名多轨工程"
+
+/**
+ * Ensures [fadeInMs] and [fadeOutMs] are non-negative and their sum never exceeds [durationMs].
+ * Single-sided fades can span up to the full [durationMs] (e.g., a 3.0s fade-out on a 4.0s clip),
+ * while overlapping fades are scaled down proportionally so both remain musical and bounded.
+ */
+fun normalizeClipFades(
+    fadeInMs: Long,
+    fadeOutMs: Long,
+    durationMs: Long
+): Pair<Long, Long> {
+    val safeDur = durationMs.coerceAtLeast(0L)
+    if (safeDur == 0L) return 0L to 0L
+    val clampedIn = fadeInMs.coerceIn(0L, safeDur)
+    val clampedOut = fadeOutMs.coerceIn(0L, safeDur)
+    val total = clampedIn + clampedOut
+    if (total <= safeDur) return clampedIn to clampedOut
+
+    val scale = safeDur.toDouble() / total.toDouble()
+    val scaledIn = (clampedIn * scale).roundToLong().coerceIn(0L, safeDur)
+    val scaledOut = (safeDur - scaledIn).coerceIn(0L, clampedOut)
+    return scaledIn to scaledOut
+}
+
+/**
+ * Adjusts only fade-in or fade-out while preserving the opposite edge's fade duration.
+ */
+fun updateSingleClipFade(
+    isFadeIn: Boolean,
+    newFadeMs: Long,
+    currentInMs: Long,
+    currentOutMs: Long,
+    durationMs: Long
+): Pair<Long, Long> {
+    val (normIn, normOut) = normalizeClipFades(currentInMs, currentOutMs, durationMs)
+    val safeDur = durationMs.coerceAtLeast(0L)
+    return if (isFadeIn) {
+        val budget = (safeDur - normOut).coerceAtLeast(0L)
+        newFadeMs.coerceIn(0L, budget) to normOut
+    } else {
+        val budget = (safeDur - normIn).coerceAtLeast(0L)
+        normIn to newFadeMs.coerceIn(0L, budget)
+    }
+}
+
+/**
+ * Adjusts both fade-in and fade-out symmetrically to [newFadeMs], clamped to half the clip duration.
+ */
+fun updateSymmetricClipFades(
+    newFadeMs: Long,
+    durationMs: Long
+): Pair<Long, Long> {
+    val half = (durationMs.coerceAtLeast(0L)) / 2L
+    val clamped = newFadeMs.coerceIn(0L, half)
+    return clamped to clamped
+}
+
+/**
+ * Enables fade-in (or fade-out) with [defaultFadeMs] when currently off, or turns it off when on.
+ * If the opposite fade occupies almost the entire clip, gently yields space so enabling is never a no-op.
+ */
+fun toggleSingleClipFade(
+    isFadeIn: Boolean,
+    currentInMs: Long,
+    currentOutMs: Long,
+    durationMs: Long,
+    defaultFadeMs: Long = DEFAULT_CLIP_FADE_MS
+): Pair<Long, Long> {
+    val (normIn, normOut) = normalizeClipFades(currentInMs, currentOutMs, durationMs)
+    val safeDur = durationMs.coerceAtLeast(0L)
+    val half = safeDur / 2L
+    return if (isFadeIn) {
+        if (normIn > 0L) {
+            0L to normOut
+        } else {
+            val remaining = (safeDur - normOut).coerceAtLeast(0L)
+            if (remaining >= FADE_ADJUST_STEP_MS) {
+                minOf(defaultFadeMs, remaining) to normOut
+            } else {
+                val targetIn = minOf(defaultFadeMs, half).coerceAtLeast(minOf(FADE_ADJUST_STEP_MS, safeDur))
+                val adjustedOut = (safeDur - targetIn).coerceAtLeast(0L)
+                targetIn to adjustedOut
+            }
+        }
+    } else {
+        if (normOut > 0L) {
+            normIn to 0L
+        } else {
+            val remaining = (safeDur - normIn).coerceAtLeast(0L)
+            if (remaining >= FADE_ADJUST_STEP_MS) {
+                normIn to minOf(defaultFadeMs, remaining)
+            } else {
+                val targetOut = minOf(defaultFadeMs, half).coerceAtLeast(minOf(FADE_ADJUST_STEP_MS, safeDur))
+                val adjustedIn = (safeDur - targetOut).coerceAtLeast(0L)
+                adjustedIn to targetOut
+            }
+        }
+    }
+}
+
+/**
+ * Enables both fade-in and fade-out together (using the active side's length or [defaultFadeMs]),
+ * or turns both off if both are already enabled.
+ */
+fun toggleBothClipFades(
+    currentInMs: Long,
+    currentOutMs: Long,
+    durationMs: Long,
+    defaultFadeMs: Long = DEFAULT_CLIP_FADE_MS
+): Pair<Long, Long> {
+    val (normIn, normOut) = normalizeClipFades(currentInMs, currentOutMs, durationMs)
+    if (normIn > 0L && normOut > 0L) return 0L to 0L
+    val seed = when {
+        normIn > 0L -> normIn
+        normOut > 0L -> normOut
+        else -> defaultFadeMs
+    }
+    return updateSymmetricClipFades(seed, durationMs)
+}
+
+/**
+ * Smart slider upper bound: keeps fine thumb control in [0..10s] on long tracks while
+ * automatically expanding if the user configures an even longer custom fade up to [availableMs].
+ */
+fun computeFadeSliderMaxMs(
+    availableMs: Long,
+    currentFadeMs: Long
+): Long {
+    val safeAvail = availableMs.coerceAtLeast(0L)
+    if (safeAvail <= 0L) return FADE_ADJUST_STEP_MS
+    val preferred = maxOf(minOf(safeAvail, MAX_FADE_SLIDER_MS), currentFadeMs.coerceIn(0L, safeAvail))
+    return preferred.coerceAtLeast(minOf(safeAvail, FADE_ADJUST_STEP_MS))
+}
+
+/**
+ * Steps a fade duration up or down to the next [stepMs] grid boundary within [0..maxMs].
+ */
+fun stepFadeDurationMs(
+    currentMs: Long,
+    increase: Boolean,
+    maxMs: Long,
+    stepMs: Long = FADE_ADJUST_STEP_MS
+): Long {
+    val safeMax = maxMs.coerceAtLeast(0L)
+    val safeCur = currentMs.coerceIn(0L, safeMax)
+    if (safeMax == 0L || stepMs <= 0L) return 0L
+    return if (increase) {
+        (((safeCur / stepMs) + 1L) * stepMs).coerceAtMost(safeMax)
+    } else {
+        if (safeCur <= 0L) 0L else (((safeCur - 1L) / stepMs) * stepMs).coerceAtLeast(0L)
+    }
+}
 
 enum class AppWorkspaceMode {
     SINGLE_TRACK,
@@ -54,7 +210,21 @@ data class ArrangerSnapshot(
     val selectedClipId: String?
 )
 
+data class ArrangerProjectSummary(
+    val id: String,
+    val title: String,
+    val updatedAtMs: Long,
+    val trackCount: Int,
+    val clipCount: Int,
+    val totalDurationMs: Long
+)
+
 data class ArrangerUiState(
+    val projectTitle: String = DEFAULT_ARRANGER_PROJECT_TITLE,
+    val currentProjectId: String? = null,
+    val lastAutoSavedAtMs: Long = 0L,
+    val savedProjects: List<ArrangerProjectSummary> = emptyList(),
+    val autoSaveDraftSummary: ArrangerProjectSummary? = null,
     val tracks: List<ArrangerTrack> = listOf(
         ArrangerTrack(name = "音轨 1", colorIndex = 0)
     ),
@@ -108,9 +278,13 @@ data class ArrangerUiState(
                 val linGain = 10.0.pow(totalDb / 20.0).toFloat()
                 val startFrame = ((clip.timelineStartMs / 1000.0) * sampleRate).roundToLong().coerceAtLeast(0L)
                 val durFrames = ((clip.durationMs / 1000.0) * sampleRate).roundToLong().coerceAtLeast(1L)
-                val maxHalfFadeMs = clip.durationMs / 2
-                val fadeInFrames = ((clip.fadeInMs.coerceIn(0L, maxHalfFadeMs) / 1000.0) * sampleRate).roundToLong()
-                val fadeOutFrames = ((clip.fadeOutMs.coerceIn(0L, maxHalfFadeMs) / 1000.0) * sampleRate).roundToLong()
+                val (normFadeInMs, normFadeOutMs) = normalizeClipFades(
+                    fadeInMs = clip.fadeInMs,
+                    fadeOutMs = clip.fadeOutMs,
+                    durationMs = clip.durationMs
+                )
+                val fadeInFrames = ((normFadeInMs / 1000.0) * sampleRate).roundToLong()
+                val fadeOutFrames = ((normFadeOutMs / 1000.0) * sampleRate).roundToLong()
 
                 out.add(
                     NativeMixClip(

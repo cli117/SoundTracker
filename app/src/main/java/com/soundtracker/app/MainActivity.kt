@@ -397,6 +397,13 @@ class MainActivity : ComponentActivity() {
                         MultiTrackArrangerScreen(
                             arranger = uiState.arranger,
                             workspaceTracks = uiState.tracks,
+                            onProjectTitleChange = viewModel::setArrangerProjectTitle,
+                            onNewBlankProject = viewModel::createNewBlankArrangerProject,
+                            onSaveProject = viewModel::saveCurrentArrangerProject,
+                            onLoadProject = viewModel::loadArrangerProject,
+                            onRestoreAutoSaveDraft = viewModel::restoreArrangerAutoSaveDraft,
+                            onRenameProject = viewModel::renameArrangerProject,
+                            onDeleteProject = viewModel::deleteArrangerProject,
                             onUndo = viewModel::undoArranger,
                             onRedo = viewModel::redoArranger,
                             onClearProject = viewModel::clearArrangerProject,

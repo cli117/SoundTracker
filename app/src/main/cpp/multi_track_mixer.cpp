@@ -46,8 +46,12 @@ inline float computeFadeMultiplier(
 ) {
     if (durationFrames <= 2) return 1.0f;
     const int64_t halfDur = durationFrames / 2;
-    const int64_t effIn = std::min(halfDur, std::max(fadeInFrames, kMicroDeclickFrames));
-    const int64_t effOut = std::min(halfDur, std::max(fadeOutFrames, kMicroDeclickFrames));
+    const int64_t effIn = fadeInFrames > 0
+        ? std::min(durationFrames, std::max(fadeInFrames, kMicroDeclickFrames))
+        : std::min(halfDur, kMicroDeclickFrames);
+    const int64_t effOut = fadeOutFrames > 0
+        ? std::min(durationFrames, std::max(fadeOutFrames, kMicroDeclickFrames))
+        : std::min(halfDur, kMicroDeclickFrames);
 
     float gain = 1.0f;
     if (effIn > 0 && localFrame < effIn) {

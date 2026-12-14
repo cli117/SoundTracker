@@ -13,10 +13,13 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +39,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
@@ -43,15 +47,18 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,6 +68,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -69,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -88,6 +97,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
@@ -99,16 +109,28 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.soundtracker.app.arranger.ArrangerClip
+import com.soundtracker.app.arranger.ArrangerProjectSummary
 import com.soundtracker.app.arranger.ArrangerTrack
 import com.soundtracker.app.arranger.ArrangerUiState
+import com.soundtracker.app.arranger.DEFAULT_ARRANGER_PROJECT_TITLE
+import com.soundtracker.app.arranger.DEFAULT_CLIP_FADE_MS
+import com.soundtracker.app.arranger.FADE_ADJUST_STEP_MS
 import com.soundtracker.app.arranger.MAX_ARRANGER_TRACKS
 import com.soundtracker.app.arranger.MIN_CLIP_DURATION_MS
+import com.soundtracker.app.arranger.computeFadeSliderMaxMs
+import com.soundtracker.app.arranger.normalizeClipFades
+import com.soundtracker.app.arranger.stepFadeDurationMs
+import com.soundtracker.app.arranger.toggleBothClipFades
+import com.soundtracker.app.arranger.toggleSingleClipFade
+import com.soundtracker.app.arranger.updateSingleClipFade
+import com.soundtracker.app.arranger.updateSymmetricClipFades
 import com.soundtracker.app.ui.theme.AmberMastering
 import com.soundtracker.app.ui.theme.CyanPrimary
 import com.soundtracker.app.ui.theme.DangerRed
@@ -125,9 +147,13 @@ import com.soundtracker.app.ui.theme.VioletAccent
 import com.soundtracker.app.ui.theme.WarmUmber
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -160,6 +186,13 @@ private enum class TimelineTouchMode {
 fun MultiTrackArrangerScreen(
     arranger: ArrangerUiState,
     workspaceTracks: List<SessionTrack>,
+    onProjectTitleChange: (String) -> Unit,
+    onNewBlankProject: () -> Unit,
+    onSaveProject: (overwriteCurrent: Boolean, customTitle: String?) -> Unit,
+    onLoadProject: (String) -> Unit,
+    onRestoreAutoSaveDraft: () -> Unit,
+    onRenameProject: (String, String) -> Unit,
+    onDeleteProject: (String) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClearProject: () -> Unit,
@@ -188,14 +221,31 @@ fun MultiTrackArrangerScreen(
     onSnapSelectedToPrevious: () -> Unit,
     onTrimClipRealtime: (clipId: String, newTimelineStartMs: Long, newSourceInMs: Long, newSourceOutMs: Long) -> Unit,
     onNudgeSelectedClipTrim: (isLeft: Boolean, deltaMs: Long) -> Unit,
-    onSelectedClipGainChange: (Float) -> Unit,
-    onSelectedClipFadesChange: (Long, Long) -> Unit,
+    onSelectedClipGainChange: (Float, Boolean) -> Unit,
+    onSelectedClipFadesChange: (Long, Long, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddClipSheet by rememberSaveable { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
-    var inspectorSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 裁剪与位置, 1 = 音量与淡化
+    var showFadeDialog by remember { mutableStateOf(false) }
+    var showEditTitleDialog by remember { mutableStateOf(false) }
+    var showProjectManagerDialog by remember { mutableStateOf(false) }
+    var inspectorSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 裁剪/位置, 1 = 音量, 2 = 淡入淡出
     var fineTargetMode by rememberSaveable { mutableIntStateOf(0) }  // 0 = 位置, 1 = 起点, 2 = 终点
+    var fadeEditTarget by rememberSaveable { mutableIntStateOf(0) }  // 0 = 淡入, 1 = 淡出, 2 = 首尾
+
+    LaunchedEffect(arranger.selectedClipId) {
+        val clip = arranger.selectedClipWithTrack?.second
+        if (clip == null) {
+            showFadeDialog = false
+        } else {
+            fadeEditTarget = when {
+                clip.fadeInMs > 0L && clip.fadeOutMs > 0L && clip.fadeInMs == clip.fadeOutMs -> 2
+                clip.fadeOutMs > 0L && clip.fadeInMs == 0L -> 1
+                else -> 0
+            }
+        }
+    }
 
     val canClear = arranger.totalClipCount > 0 || arranger.tracks.size > 1
 
@@ -205,7 +255,9 @@ fun MultiTrackArrangerScreen(
             .background(StudioBg)
             .statusBarsPadding()
     ) {
-        val isTablet = maxWidth >= 720.dp
+        val availWidth = maxWidth
+        val isTablet = availWidth >= 720.dp
+        val isCompactWidth = availWidth < 385.dp
         val isShortLandscape = maxHeight < 480.dp
         val trackHeaderWidth = if (isTablet) 126.dp else TRACK_HEADER_WIDTH
         val trackRowHeight = when {
@@ -218,93 +270,205 @@ fun MultiTrackArrangerScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             // ================================================================
             // 1. Fixed Top Header Bar (52.dp / 46.dp on short landscape)
+            //    Mirrors Melody Studio: 《Project Title》✎ + ✓ 已存·工程 | Undo/Redo/Reset/Export
             // ================================================================
             Surface(
                 color = StudioSurface,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                val isCompactHeader = availWidth < 430.dp
+                val pillHeight = if (isShortLandscape) 28.dp else 32.dp
+                val maxRightStripWidth = when {
+                    isTablet -> availWidth * 0.56f
+                    isCompactWidth -> availWidth * 0.54f
+                    else -> availWidth * 0.58f
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(if (isShortLandscape) 46.dp else 52.dp)
-                        .padding(horizontal = if (isTablet) 18.dp else 12.dp),
+                        .padding(horizontal = if (isTablet) 16.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CompactHeaderBtn(
-                        icon = Icons.AutoMirrored.Rounded.Undo,
-                        label = "撤销",
-                        enabled = arranger.canUndo,
-                        onClick = onUndo
-                    )
-                    CompactHeaderBtn(
-                        icon = Icons.AutoMirrored.Rounded.Redo,
-                        label = "重做",
-                        enabled = arranger.canRedo,
-                        onClick = onRedo
-                    )
-                    val clearShape = RoundedCornerShape(8.dp)
-                    Surface(
-                        shape = clearShape,
-                        color = StudioSurfaceElevated.copy(alpha = if (canClear) 0.85f else 0.4f),
-                        border = BorderStroke(1.dp, StudioBorder),
+                    // Left Adaptive Cluster: Editable Project Title + Saved Status / Project Manager Pill
+                    Row(
                         modifier = Modifier
-                            .height(32.dp)
-                            .clip(clearShape)
-                            .clickable(enabled = canClear) { showClearConfirm = true }
+                            .weight(1f)
+                            .padding(end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 9.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable { showEditTitleDialog = true }
+                                .padding(horizontal = 3.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "重置",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (canClear) TextSecondary else TextMuted.copy(alpha = 0.45f),
-                                maxLines = 1
+                                text = "《${arranger.projectTitle.ifBlank { DEFAULT_ARRANGER_PROJECT_TITLE }}》",
+                                fontFamily = FontFamily.Serif,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isTablet) 14.5.sp else 12.5.sp,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.DriveFileRenameOutline,
+                                contentDescription = "修改工程名称",
+                                tint = CyanPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+
+                        val isSavedProject = arranger.currentProjectId != null
+                        val savedCount = arranger.savedProjects.size
+                        val projShape = RoundedCornerShape(8.dp)
+                        Surface(
+                            shape = projShape,
+                            color = if (isSavedProject) EmeraldLossless.copy(alpha = 0.13f) else StudioSurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSavedProject) EmeraldLossless.copy(alpha = 0.48f) else StudioBorder
+                            ),
+                            modifier = Modifier
+                                .height(pillHeight)
+                                .clip(projShape)
+                                .clickable { showProjectManagerDialog = true }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = if (isCompactHeader) 6.dp else 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSavedProject) Icons.Rounded.Check else Icons.Rounded.FolderOpen,
+                                    contentDescription = "多轨工程与存档",
+                                    tint = if (isSavedProject) EmeraldLossless else CyanPrimary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = when {
+                                        isCompactHeader && isSavedProject && savedCount > 1 -> "已存·$savedCount"
+                                        isCompactHeader && isSavedProject -> "已存"
+                                        isCompactHeader && savedCount > 0 -> "工程·$savedCount"
+                                        isCompactHeader -> "草稿"
+                                        isSavedProject && savedCount > 1 -> "已存·工程 ($savedCount)"
+                                        isSavedProject -> "已存·工程"
+                                        savedCount > 0 -> "草稿/工程 ($savedCount)"
+                                        else -> "草稿/工程"
+                                    },
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isSavedProject) EmeraldLossless else TextPrimary,
+                                    maxLines = 1
+                                )
+                                if (isTablet && isSavedProject && arranger.lastAutoSavedAtMs > 0L) {
+                                    val timeTag = formatArrangerShortClock(arranger.lastAutoSavedAtMs)
+                                    if (timeTag.isNotEmpty()) {
+                                        Text(
+                                            text = " · $timeTag",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = EmeraldLossless.copy(alpha = 0.82f),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right Compact Control Strip (widthIn BEFORE horizontalScroll per AGENTS.md)
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = maxRightStripWidth)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactHeader) 4.dp else 6.dp)
+                    ) {
+                        CompactHeaderBtn(
+                            icon = Icons.AutoMirrored.Rounded.Undo,
+                            label = "撤销",
+                            showLabel = isTablet,
+                            enabled = arranger.canUndo,
+                            onClick = onUndo
+                        )
+                        CompactHeaderBtn(
+                            icon = Icons.AutoMirrored.Rounded.Redo,
+                            label = "重做",
+                            showLabel = isTablet,
+                            enabled = arranger.canRedo,
+                            onClick = onRedo
+                        )
+                        val clearShape = RoundedCornerShape(8.dp)
+                        Surface(
+                            shape = clearShape,
+                            color = StudioSurfaceElevated.copy(alpha = if (canClear) 0.85f else 0.4f),
+                            border = BorderStroke(1.dp, StudioBorder),
+                            modifier = Modifier
+                                .height(pillHeight)
+                                .clip(clearShape)
+                                .clickable(enabled = canClear) { showClearConfirm = true }
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = if (isCompactHeader) 7.dp else 9.dp)
+                            ) {
+                                Text(
+                                    text = "重置",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (canClear) TextSecondary else TextMuted.copy(alpha = 0.45f),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        val hasClips = arranger.totalClipCount > 0
+                        val exportShape = RoundedCornerShape(9.dp)
+                        Surface(
+                            shape = exportShape,
+                            color = if (hasClips) CyanPrimary else StudioSurfaceElevated,
+                            border = BorderStroke(1.dp, if (hasClips) CyanPrimary else StudioBorder),
+                            modifier = Modifier
+                                .height(if (isShortLandscape) 30.dp else 33.dp)
+                                .clip(exportShape)
+                                .clickable(enabled = hasClips, onClick = onExportMixdown)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = if (isCompactHeader) 8.dp else 11.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = null,
+                                    tint = if (hasClips) OnAccentLight else TextMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = when {
+                                        isCompactWidth -> "合成"
+                                        hasClips -> "合成新音轨"
+                                        else -> "合成音轨"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (hasClips) OnAccentLight else TextMuted,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
-
-                val hasClips = arranger.totalClipCount > 0
-                val exportShape = RoundedCornerShape(10.dp)
-                Surface(
-                    shape = exportShape,
-                    color = if (hasClips) CyanPrimary else StudioSurfaceElevated,
-                    border = BorderStroke(1.dp, if (hasClips) CyanPrimary else StudioBorder),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .clip(exportShape)
-                        .clickable(enabled = hasClips, onClick = onExportMixdown)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = null,
-                            tint = if (hasClips) OnAccentLight else TextMuted,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = if (hasClips) "合成新音轨" else "合成音轨",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (hasClips) OnAccentLight else TextMuted,
-                            maxLines = 1
-                        )
-                    }
-                }
             }
-        }
 
         HorizontalDivider(color = StudioBorder)
 
@@ -461,10 +625,15 @@ fun MultiTrackArrangerScreen(
         // ====================================================================
         ArrangerConstantBottomDock(
             arranger = arranger,
+            isCompactWidth = isCompactWidth,
             inspectorSubTab = inspectorSubTab,
             onInspectorSubTabChange = { inspectorSubTab = it },
             fineTargetMode = fineTargetMode,
             onFineTargetModeChange = { fineTargetMode = it },
+            fadeEditTarget = fadeEditTarget,
+            onFadeEditTargetChange = { fadeEditTarget = it },
+            onOpenFadeDialog = { showFadeDialog = true },
+            onBeginGestureUndo = onBeginGestureUndo,
             onSplitAtPlayhead = onSplitAtPlayhead,
             onOpenAddClipSheet = { showAddClipSheet = true },
             onAddTrack = onAddTrack,
@@ -487,16 +656,66 @@ fun MultiTrackArrangerScreen(
         }
     }
 
+    if (showFadeDialog) {
+        val selectedClip = arranger.selectedClipWithTrack?.second
+        if (selectedClip != null) {
+            ClipFadeSettingsDialog(
+                clip = selectedClip,
+                onApply = { fadeInMs, fadeOutMs ->
+                    onSelectedClipFadesChange(fadeInMs, fadeOutMs, true)
+                    showFadeDialog = false
+                },
+                onDismiss = { showFadeDialog = false }
+            )
+        } else {
+            showFadeDialog = false
+        }
+    }
+
+    if (showEditTitleDialog) {
+        ArrangerEditTitleDialog(
+            currentTitle = arranger.projectTitle,
+            onConfirm = { newTitle ->
+                onProjectTitleChange(newTitle)
+                showEditTitleDialog = false
+            },
+            onDismiss = { showEditTitleDialog = false }
+        )
+    }
+
+    if (showProjectManagerDialog) {
+        ArrangerProjectManagerDialog(
+            arranger = arranger,
+            onUpdateTitle = onProjectTitleChange,
+            onNewBlankProject = {
+                onNewBlankProject()
+                showProjectManagerDialog = false
+            },
+            onSaveProject = onSaveProject,
+            onLoadProject = { projectId ->
+                onLoadProject(projectId)
+                showProjectManagerDialog = false
+            },
+            onRestoreAutoSaveDraft = {
+                onRestoreAutoSaveDraft()
+                showProjectManagerDialog = false
+            },
+            onRenameProject = onRenameProject,
+            onDeleteProject = onDeleteProject,
+            onDismiss = { showProjectManagerDialog = false }
+        )
+    }
+
     if (showClearConfirm) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             containerColor = StudioSurface,
             title = {
-                Text("重置多轨混剪台？", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("重置当前画布？", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
             text = {
                 Text(
-                    "将清空当前所有轨道上的切片并恢复为默认的 1 条空音轨（单曲工作台里的原音频文件不会被删除，仍可点击撤销恢复）。",
+                    "将清空当前工程轨道上的所有切片并恢复为默认的 1 条空音轨（单曲工作台里的原音频不会被删除，也可点击撤销恢复）。如需保留当前工程另开新项目，请点左上角「工程」→「新建空白工程」。",
                     fontSize = 13.sp,
                     color = TextSecondary
                 )
@@ -1258,14 +1477,16 @@ private fun MultiTrackTimelineStage(
                                     val binFloat = (srcMs.toFloat() / clip.sourceDurationMs.toFloat()) * (peaks.size - 1)
                                     val binIdx = binFloat.roundToInt().coerceIn(0, peaks.lastIndex)
 
-                                    // Apply visual fade envelope preview on waveform bars!
+                                    // Apply visual raised-cosine fade envelope preview matching DSP engine!
                                     var env = 1f
                                     if (clip.fadeInMs > 0L && relMs < clip.fadeInMs) {
-                                        env *= (relMs.toFloat() / clip.fadeInMs.toFloat()).coerceIn(0.08f, 1f)
+                                        val t = (relMs.toFloat() / clip.fadeInMs.toFloat()).coerceIn(0f, 1f)
+                                        env *= (0.5f - 0.5f * cos(PI.toFloat() * t)).coerceIn(0.08f, 1f)
                                     }
                                     val remMs = clip.durationMs - relMs
                                     if (clip.fadeOutMs > 0L && remMs < clip.fadeOutMs) {
-                                        env *= (remMs.toFloat() / clip.fadeOutMs.toFloat()).coerceIn(0.08f, 1f)
+                                        val t = (remMs.toFloat() / clip.fadeOutMs.toFloat()).coerceIn(0f, 1f)
+                                        env *= (0.5f - 0.5f * cos(PI.toFloat() * t)).coerceIn(0.08f, 1f)
                                     }
 
                                     val amp = (peaks[binIdx] * env).coerceIn(0.06f, 1f)
@@ -1280,27 +1501,97 @@ private fun MultiTrackTimelineStage(
                                 }
                             }
 
-                            // Fade-In / Fade-Out Visual Curve Lines
-                            if (clip.fadeInMs > 0L) {
-                                val fadeEndX = (xStart + clip.fadeInMs * pxPerMs).coerceAtMost(xEnd)
-                                if (fadeEndX > xStart + 2f) {
-                                    drawLine(
-                                        color = accent.copy(alpha = 0.9f * alphaFactor),
-                                        start = Offset(xStart, topY + clipH),
-                                        end = Offset(fadeEndX, topY + 2.dp.toPx()),
-                                        strokeWidth = 1.5.dp.toPx()
-                                    )
-                                }
-                            }
-                            if (clip.fadeOutMs > 0L) {
-                                val fadeStartX = (xEnd - clip.fadeOutMs * pxPerMs).coerceAtLeast(xStart)
-                                if (xEnd > fadeStartX + 2f) {
-                                    drawLine(
-                                        color = accent.copy(alpha = 0.9f * alphaFactor),
-                                        start = Offset(fadeStartX, topY + 2.dp.toPx()),
-                                        end = Offset(xEnd, topY + clipH),
-                                        strokeWidth = 1.5.dp.toPx()
-                                    )
+                            // Fade-In / Fade-Out Raised-Cosine Visual Curves + Shaded Envelope
+                            val (visFadeInMs, visFadeOutMs) = normalizeClipFades(
+                                clip.fadeInMs,
+                                clip.fadeOutMs,
+                                clip.durationMs
+                            )
+                            if (visFadeInMs > 0L || visFadeOutMs > 0L) {
+                                clipRect(
+                                    left = drawLeft,
+                                    top = topY,
+                                    right = drawRight,
+                                    bottom = topY + clipH
+                                ) {
+                                    val curveTopY = topY + 2.dp.toPx()
+                                    val curveBottomY = topY + clipH
+                                    val curveSpanY = (curveBottomY - curveTopY).coerceAtLeast(1f)
+                                    val steps = 16
+
+                                    if (visFadeInMs > 0L) {
+                                        val fadeEndX = (xStart + visFadeInMs * pxPerMs).coerceAtMost(xEnd)
+                                        val spanX = fadeEndX - xStart
+                                        if (spanX > 2f) {
+                                            val strokePath = Path()
+                                            val fillPath = Path().apply {
+                                                moveTo(xStart, topY)
+                                                lineTo(fadeEndX, topY)
+                                                lineTo(fadeEndX, curveTopY)
+                                            }
+                                            for (s in 0..steps) {
+                                                val u = s.toFloat() / steps.toFloat()
+                                                val px = xStart + spanX * u
+                                                val gain = 0.5f - 0.5f * cos(PI.toFloat() * u)
+                                                val py = curveBottomY - curveSpanY * gain
+                                                if (s == 0) strokePath.moveTo(px, py) else strokePath.lineTo(px, py)
+                                            }
+                                            for (s in steps downTo 0) {
+                                                val u = s.toFloat() / steps.toFloat()
+                                                val px = xStart + spanX * u
+                                                val gain = 0.5f - 0.5f * cos(PI.toFloat() * u)
+                                                val py = curveBottomY - curveSpanY * gain
+                                                fillPath.lineTo(px, py)
+                                            }
+                                            fillPath.close()
+                                            drawPath(
+                                                path = fillPath,
+                                                color = StudioBg.copy(alpha = 0.34f * alphaFactor)
+                                            )
+                                            drawPath(
+                                                path = strokePath,
+                                                color = accent.copy(alpha = 0.92f * alphaFactor),
+                                                style = Stroke(width = 1.6.dp.toPx())
+                                            )
+                                        }
+                                    }
+
+                                    if (visFadeOutMs > 0L) {
+                                        val fadeStartX = (xEnd - visFadeOutMs * pxPerMs).coerceAtLeast(xStart)
+                                        val spanX = xEnd - fadeStartX
+                                        if (spanX > 2f) {
+                                            val strokePath = Path()
+                                            val fillPath = Path().apply {
+                                                moveTo(fadeStartX, topY)
+                                                lineTo(xEnd, topY)
+                                                lineTo(xEnd, curveBottomY)
+                                            }
+                                            for (s in 0..steps) {
+                                                val u = s.toFloat() / steps.toFloat()
+                                                val px = fadeStartX + spanX * u
+                                                val gain = 0.5f + 0.5f * cos(PI.toFloat() * u)
+                                                val py = curveBottomY - curveSpanY * gain
+                                                if (s == 0) strokePath.moveTo(px, py) else strokePath.lineTo(px, py)
+                                            }
+                                            for (s in steps downTo 0) {
+                                                val u = s.toFloat() / steps.toFloat()
+                                                val px = fadeStartX + spanX * u
+                                                val gain = 0.5f + 0.5f * cos(PI.toFloat() * u)
+                                                val py = curveBottomY - curveSpanY * gain
+                                                fillPath.lineTo(px, py)
+                                            }
+                                            fillPath.close()
+                                            drawPath(
+                                                path = fillPath,
+                                                color = StudioBg.copy(alpha = 0.34f * alphaFactor)
+                                            )
+                                            drawPath(
+                                                path = strokePath,
+                                                color = accent.copy(alpha = 0.92f * alphaFactor),
+                                                style = Stroke(width = 1.6.dp.toPx())
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -1353,7 +1644,11 @@ private fun MultiTrackTimelineStage(
                                 val gainStr = if (abs(clip.gainDb) >= 0.1f) {
                                     String.format(Locale.US, " %+.1fdB", clip.gainDb)
                                 } else ""
-                                val rawLabel = "${clip.sourceTitle} · $durStr$gainStr"
+                                val fadeStr = buildString {
+                                    if (visFadeInMs > 0L) append(" ↗${formatFadeSeconds(visFadeInMs)}")
+                                    if (visFadeOutMs > 0L) append(" ↘${formatFadeSeconds(visFadeOutMs)}")
+                                }
+                                val rawLabel = "${clip.sourceTitle} · $durStr$gainStr$fadeStr"
                                 clipTitlePaint.color = android.graphics.Color.argb(
                                     (235 * alphaFactor).roundToInt(),
                                     20, 20, 19
@@ -1406,10 +1701,15 @@ private fun MultiTrackTimelineStage(
 @Composable
 private fun ArrangerConstantBottomDock(
     arranger: ArrangerUiState,
+    isCompactWidth: Boolean,
     inspectorSubTab: Int,
     onInspectorSubTabChange: (Int) -> Unit,
     fineTargetMode: Int,
     onFineTargetModeChange: (Int) -> Unit,
+    fadeEditTarget: Int,
+    onFadeEditTargetChange: (Int) -> Unit,
+    onOpenFadeDialog: () -> Unit,
+    onBeginGestureUndo: () -> Unit,
     onSplitAtPlayhead: () -> Unit,
     onOpenAddClipSheet: () -> Unit,
     onAddTrack: () -> Unit,
@@ -1423,8 +1723,8 @@ private fun ArrangerConstantBottomDock(
     onSnapSelectedToPlayhead: () -> Unit,
     onSnapSelectedToPrevious: () -> Unit,
     onNudgeSelectedClipTrim: (Boolean, Long) -> Unit,
-    onSelectedClipGainChange: (Float) -> Unit,
-    onSelectedClipFadesChange: (Long, Long) -> Unit,
+    onSelectedClipGainChange: (Float, Boolean) -> Unit,
+    onSelectedClipFadesChange: (Long, Long, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val selectedPair = arranger.selectedClipWithTrack
@@ -1609,14 +1909,19 @@ private fun ArrangerConstantBottomDock(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         SubTabChip(
-                            label = "裁剪/位置",
+                            label = if (isCompactWidth) "位置" else "裁剪/位置",
                             selected = inspectorSubTab == 0,
                             onClick = { onInspectorSubTabChange(0) }
                         )
                         SubTabChip(
-                            label = "音量/淡化",
+                            label = "音量",
                             selected = inspectorSubTab == 1,
                             onClick = { onInspectorSubTabChange(1) }
+                        )
+                        SubTabChip(
+                            label = "淡入淡出",
+                            selected = inspectorSubTab == 2,
+                            onClick = { onInspectorSubTabChange(2) }
                         )
                         SubTabChip(
                             label = "完成",
@@ -1627,85 +1932,112 @@ private fun ArrangerConstantBottomDock(
                 }
 
                 // Row 2 (42.dp): Precision Controls (No Height Change!)
-                if (inspectorSubTab == 0) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        // Target selector: 位置 / 起点 / 终点
-                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            listOf("位置", "起点", "终点").forEachIndexed { idx, txt ->
-                                SubTabChip(
-                                    label = txt,
-                                    selected = fineTargetMode == idx,
-                                    onClick = { onFineTargetModeChange(idx) }
-                                )
-                            }
-                        }
-
-                        val readoutMs = when (fineTargetMode) {
-                            0 -> clip.timelineStartMs
-                            1 -> clip.sourceInMs
-                            else -> clip.sourceOutMs
-                        }
-
+                when (inspectorSubTab) {
+                    0 -> {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            MiniSquareBtn("−") {
-                                when (fineTargetMode) {
-                                    0 -> onNudgeSelectedClipPos(-100L)
-                                    1 -> onNudgeSelectedClipTrim(true, -100L)
-                                    else -> onNudgeSelectedClipTrim(false, -100L)
+                            // Target selector: 位置 / 起点 / 终点
+                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                listOf("位置", "起点", "终点").forEachIndexed { idx, txt ->
+                                    SubTabChip(
+                                        label = txt,
+                                        selected = fineTargetMode == idx,
+                                        onClick = { onFineTargetModeChange(idx) }
+                                    )
                                 }
                             }
-                            Text(
-                                text = formatTimeTenths(readoutMs),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary,
-                                maxLines = 1
-                            )
-                            MiniSquareBtn("+") {
-                                when (fineTargetMode) {
-                                    0 -> onNudgeSelectedClipPos(100L)
-                                    1 -> onNudgeSelectedClipTrim(true, 100L)
-                                    else -> onNudgeSelectedClipTrim(false, 100L)
-                                }
-                            }
-                        }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SubTabChip(label = "贴前段", selected = false, onClick = onSnapSelectedToPrevious)
-                            SubTabChip(label = "至指针", selected = false, onClick = onSnapSelectedToPlayhead)
+                            val readoutMs = when (fineTargetMode) {
+                                0 -> clip.timelineStartMs
+                                1 -> clip.sourceInMs
+                                else -> clip.sourceOutMs
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                MiniSquareBtn("−") {
+                                    when (fineTargetMode) {
+                                        0 -> onNudgeSelectedClipPos(-100L)
+                                        1 -> onNudgeSelectedClipTrim(true, -100L)
+                                        else -> onNudgeSelectedClipTrim(false, -100L)
+                                    }
+                                }
+                                Text(
+                                    text = formatTimeTenths(readoutMs),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary,
+                                    maxLines = 1
+                                )
+                                MiniSquareBtn("+") {
+                                    when (fineTargetMode) {
+                                        0 -> onNudgeSelectedClipPos(100L)
+                                        1 -> onNudgeSelectedClipTrim(true, 100L)
+                                        else -> onNudgeSelectedClipTrim(false, 100L)
+                                    }
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SubTabChip(label = "贴前段", selected = false, onClick = onSnapSelectedToPrevious)
+                                SubTabChip(label = "至指针", selected = false, onClick = onSnapSelectedToPlayhead)
+                            }
                         }
                     }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+
+                    1 -> {
+                        var gainDragUndoRecorded by remember(clip.id) { mutableStateOf(false) }
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("音量", fontSize = 11.sp, color = TextSecondary, maxLines = 1)
-                            MiniSquareBtn("−") { onSelectedClipGainChange(clip.gainDb - 0.5f) }
-                            val gShape = RoundedCornerShape(6.dp)
+                            Text(
+                                text = "片段音量",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextSecondary,
+                                maxLines = 1
+                            )
+                            MiniSquareBtn("−") { onSelectedClipGainChange(clip.gainDb - 0.5f, true) }
+                            Slider(
+                                value = clip.gainDb,
+                                onValueChange = { nextDb ->
+                                    if (!gainDragUndoRecorded) {
+                                        onBeginGestureUndo()
+                                        gainDragUndoRecorded = true
+                                    }
+                                    onSelectedClipGainChange(nextDb, false)
+                                },
+                                onValueChangeFinished = { gainDragUndoRecorded = false },
+                                valueRange = -18f..12f,
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = CyanPrimary,
+                                    activeTrackColor = CyanPrimary,
+                                    inactiveTrackColor = StudioBorder
+                                )
+                            )
+                            MiniSquareBtn("+") { onSelectedClipGainChange(clip.gainDb + 0.5f, true) }
+                            val gShape = RoundedCornerShape(7.dp)
                             Surface(
                                 shape = gShape,
                                 color = StudioSurfaceElevated,
+                                border = BorderStroke(1.dp, StudioBorder),
                                 modifier = Modifier
+                                    .widthIn(min = 58.dp)
                                     .clip(gShape)
-                                    .clickable { onSelectedClipGainChange(0f) }
+                                    .clickable { onSelectedClipGainChange(0f, true) }
                             ) {
                                 Text(
                                     text = String.format(Locale.US, "%+.1fdB", clip.gainDb),
@@ -1713,36 +2045,205 @@ private fun ArrangerConstantBottomDock(
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     color = if (abs(clip.gainDb) > 0.1f) CyanPrimary else TextPrimary,
+                                    textAlign = TextAlign.Center,
                                     maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                                 )
                             }
-                            MiniSquareBtn("+") { onSelectedClipGainChange(clip.gainDb + 0.5f) }
+                        }
+                    }
+
+                    else -> {
+                        val (normInMs, normOutMs) = normalizeClipFades(
+                            clip.fadeInMs,
+                            clip.fadeOutMs,
+                            clip.durationMs
+                        )
+                        val hasIn = normInMs > 0L
+                        val hasOut = normOutMs > 0L
+                        val availableMs = when (fadeEditTarget) {
+                            0 -> (clip.durationMs - normOutMs).coerceAtLeast(0L)
+                            1 -> (clip.durationMs - normInMs).coerceAtLeast(0L)
+                            else -> clip.durationMs / 2L
+                        }
+                        val currentTargetMs = when (fadeEditTarget) {
+                            0 -> normInMs.coerceIn(0L, availableMs)
+                            1 -> normOutMs.coerceIn(0L, availableMs)
+                            else -> if (normInMs == normOutMs) {
+                                normInMs.coerceIn(0L, availableMs)
+                            } else {
+                                ((normInMs + normOutMs) / 2L).coerceIn(0L, availableMs)
+                            }
+                        }
+                        val sliderMaxMs = computeFadeSliderMaxMs(availableMs, currentTargetMs)
+                        var fadeDragUndoRecorded by remember(clip.id, fadeEditTarget) {
+                            mutableStateOf(false)
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            val hasIn = clip.fadeInMs >= 400L
-                            val hasOut = clip.fadeOutMs >= 400L
-                            SubTabChip(
-                                label = "无淡化",
-                                selected = !hasIn && !hasOut,
-                                onClick = { onSelectedClipFadesChange(0L, 0L) }
+                        fun applyTargetFade(nextMs: Long, recordUndo: Boolean) {
+                            val (inMs, outMs) = when (fadeEditTarget) {
+                                0 -> updateSingleClipFade(
+                                    isFadeIn = true,
+                                    newFadeMs = nextMs,
+                                    currentInMs = normInMs,
+                                    currentOutMs = normOutMs,
+                                    durationMs = clip.durationMs
+                                )
+                                1 -> updateSingleClipFade(
+                                    isFadeIn = false,
+                                    newFadeMs = nextMs,
+                                    currentInMs = normInMs,
+                                    currentOutMs = normOutMs,
+                                    durationMs = clip.durationMs
+                                )
+                                else -> updateSymmetricClipFades(nextMs, clip.durationMs)
+                            }
+                            onSelectedClipFadesChange(inMs, outMs, recordUndo)
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            // Fade mode selector + 1-tap default toggle (default = 2.0s)
+                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                FadeModeChip(
+                                    label = "淡入",
+                                    active = hasIn,
+                                    focused = fadeEditTarget == 0,
+                                    onClick = {
+                                        if (fadeEditTarget != 0 && hasIn) {
+                                            onFadeEditTargetChange(0)
+                                        } else {
+                                            onFadeEditTargetChange(0)
+                                            val (inMs, outMs) = toggleSingleClipFade(
+                                                isFadeIn = true,
+                                                currentInMs = normInMs,
+                                                currentOutMs = normOutMs,
+                                                durationMs = clip.durationMs
+                                            )
+                                            onSelectedClipFadesChange(inMs, outMs, true)
+                                        }
+                                    }
+                                )
+                                FadeModeChip(
+                                    label = "淡出",
+                                    active = hasOut,
+                                    focused = fadeEditTarget == 1,
+                                    onClick = {
+                                        if (fadeEditTarget != 1 && hasOut) {
+                                            onFadeEditTargetChange(1)
+                                        } else {
+                                            onFadeEditTargetChange(1)
+                                            val (inMs, outMs) = toggleSingleClipFade(
+                                                isFadeIn = false,
+                                                currentInMs = normInMs,
+                                                currentOutMs = normOutMs,
+                                                durationMs = clip.durationMs
+                                            )
+                                            onSelectedClipFadesChange(inMs, outMs, true)
+                                        }
+                                    }
+                                )
+                                FadeModeChip(
+                                    label = "首尾",
+                                    active = hasIn && hasOut,
+                                    focused = fadeEditTarget == 2,
+                                    onClick = {
+                                        if (fadeEditTarget != 2 && hasIn && hasOut) {
+                                            onFadeEditTargetChange(2)
+                                        } else {
+                                            onFadeEditTargetChange(2)
+                                            val (inMs, outMs) = toggleBothClipFades(
+                                                currentInMs = normInMs,
+                                                currentOutMs = normOutMs,
+                                                durationMs = clip.durationMs
+                                            )
+                                            onSelectedClipFadesChange(inMs, outMs, true)
+                                        }
+                                    }
+                                )
+                            }
+
+                            MiniSquareBtn(
+                                symbol = "−",
+                                enabled = currentTargetMs > 0L
+                            ) {
+                                applyTargetFade(
+                                    stepFadeDurationMs(currentTargetMs, increase = false, maxMs = availableMs),
+                                    true
+                                )
+                            }
+
+                            Slider(
+                                value = currentTargetMs.toFloat().coerceIn(0f, sliderMaxMs.toFloat()),
+                                onValueChange = { rawMs ->
+                                    val snapped = ((rawMs / FADE_ADJUST_STEP_MS.toFloat()).roundToLong() * FADE_ADJUST_STEP_MS)
+                                        .coerceIn(0L, availableMs)
+                                    if (!fadeDragUndoRecorded) {
+                                        onBeginGestureUndo()
+                                        fadeDragUndoRecorded = true
+                                    }
+                                    applyTargetFade(snapped, false)
+                                },
+                                onValueChangeFinished = { fadeDragUndoRecorded = false },
+                                enabled = availableMs > 0L,
+                                valueRange = 0f..sliderMaxMs.toFloat().coerceAtLeast(FADE_ADJUST_STEP_MS.toFloat()),
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = CyanPrimary,
+                                    activeTrackColor = CyanPrimary,
+                                    inactiveTrackColor = StudioBorder
+                                )
                             )
-                            SubTabChip(
-                                label = "淡入",
-                                selected = hasIn && !hasOut,
-                                onClick = { onSelectedClipFadesChange(800L, 0L) }
-                            )
-                            SubTabChip(
-                                label = "淡出",
-                                selected = !hasIn && hasOut,
-                                onClick = { onSelectedClipFadesChange(0L, 800L) }
-                            )
-                            SubTabChip(
-                                label = "首尾淡化",
-                                selected = hasIn && hasOut,
-                                onClick = { onSelectedClipFadesChange(800L, 800L) }
-                            )
+
+                            MiniSquareBtn(
+                                symbol = "+",
+                                enabled = currentTargetMs < availableMs
+                            ) {
+                                applyTargetFade(
+                                    stepFadeDurationMs(currentTargetMs, increase = true, maxMs = availableMs),
+                                    true
+                                )
+                            }
+
+                            val pillLabel = if (fadeEditTarget == 2 && normInMs != normOutMs) {
+                                "${formatFadeSecondsCompact(normInMs)}/${formatFadeSecondsCompact(normOutMs)}"
+                            } else {
+                                formatFadeSeconds(currentTargetMs)
+                            }
+                            val pillHighlighted = when (fadeEditTarget) {
+                                0 -> hasIn
+                                1 -> hasOut
+                                else -> hasIn || hasOut
+                            }
+                            val fadePillShape = RoundedCornerShape(7.dp)
+                            Surface(
+                                shape = fadePillShape,
+                                color = if (pillHighlighted) CyanPrimary.copy(alpha = 0.12f) else StudioSurfaceElevated,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (pillHighlighted) CyanPrimary.copy(alpha = 0.55f) else StudioBorder
+                                ),
+                                modifier = Modifier
+                                    .widthIn(min = 48.dp)
+                                    .clip(fadePillShape)
+                                    .clickable(onClick = onOpenFadeDialog)
+                            ) {
+                                Text(
+                                    text = pillLabel,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (pillHighlighted) CyanPrimary else TextPrimary,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2067,6 +2568,7 @@ private fun AddArrangerClipBottomSheet(
 private fun CompactHeaderBtn(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    showLabel: Boolean = true,
     enabled: Boolean,
     onClick: () -> Unit
 ) {
@@ -2082,7 +2584,7 @@ private fun CompactHeaderBtn(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp)
+            modifier = Modifier.padding(horizontal = if (showLabel) 8.dp else 7.dp)
         ) {
             Icon(
                 imageVector = icon,
@@ -2090,14 +2592,16 @@ private fun CompactHeaderBtn(
                 tint = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.45f),
                 modifier = Modifier.size(15.dp)
             )
-            Spacer(modifier = Modifier.width(3.dp))
-            Text(
-                text = label,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.45f),
-                maxLines = 1
-            )
+            if (showLabel) {
+                Spacer(modifier = Modifier.width(3.dp))
+                Text(
+                    text = label,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.45f),
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -2105,17 +2609,18 @@ private fun CompactHeaderBtn(
 @Composable
 private fun MiniSquareBtn(
     symbol: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(7.dp)
     Surface(
         shape = shape,
-        color = StudioSurface,
-        border = BorderStroke(1.dp, StudioBorder),
+        color = if (enabled) StudioSurface else StudioSurfaceElevated.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, if (enabled) StudioBorder else StudioBorder.copy(alpha = 0.55f)),
         modifier = Modifier
             .size(28.dp)
             .clip(shape)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
@@ -2123,7 +2628,7 @@ private fun MiniSquareBtn(
                 fontSize = 15.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimary
+                color = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.45f)
             )
         }
     }
@@ -2186,6 +2691,382 @@ private fun SubTabChip(
                 color = if (selected) OnAccentLight else TextPrimary,
                 maxLines = 1
             )
+        }
+    }
+}
+
+@Composable
+private fun FadeModeChip(
+    label: String,
+    active: Boolean,
+    focused: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(6.dp)
+    val bgColor = when {
+        active && focused -> CyanPrimary
+        active -> CyanPrimary.copy(alpha = 0.14f)
+        focused -> StudioSurface
+        else -> StudioSurfaceElevated
+    }
+    val borderColor = when {
+        active -> CyanPrimary
+        focused -> TextPrimary
+        else -> StudioBorder
+    }
+    val borderWidth = if (focused && !active) 1.3.dp else 1.dp
+    val textColor = when {
+        active && focused -> OnAccentLight
+        active -> CyanPrimary
+        focused -> TextPrimary
+        else -> TextSecondary
+    }
+
+    Surface(
+        shape = shape,
+        color = bgColor,
+        border = BorderStroke(borderWidth, borderColor),
+        modifier = Modifier
+            .height(26.dp)
+            .clip(shape)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = if (active || focused) FontWeight.Bold else FontWeight.Medium,
+                color = textColor,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp)
+            )
+            if (active && !focused) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 2.5.dp, end = 2.5.dp)
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(CyanPrimary)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClipFadeSettingsDialog(
+    clip: ArrangerClip,
+    onApply: (fadeInMs: Long, fadeOutMs: Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val (initIn, initOut) = normalizeClipFades(clip.fadeInMs, clip.fadeOutMs, clip.durationMs)
+    var draftInMs by remember(clip.id) { mutableStateOf(initIn) }
+    var draftOutMs by remember(clip.id) { mutableStateOf(initOut) }
+    var inText by remember(clip.id) { mutableStateOf(formatFadeSecondsInput(initIn)) }
+    var outText by remember(clip.id) { mutableStateOf(formatFadeSecondsInput(initOut)) }
+
+    val maxInBudgetMs = (clip.durationMs - draftOutMs).coerceAtLeast(0L)
+    val maxOutBudgetMs = (clip.durationMs - draftInMs).coerceAtLeast(0L)
+
+    fun setFadeIn(ms: Long) {
+        val clamped = ms.coerceIn(0L, maxInBudgetMs)
+        draftInMs = clamped
+        inText = formatFadeSecondsInput(clamped)
+    }
+
+    fun setFadeOut(ms: Long) {
+        val clamped = ms.coerceIn(0L, maxOutBudgetMs)
+        draftOutMs = clamped
+        outText = formatFadeSecondsInput(clamped)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioSurface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "淡入 / 淡出时长设置",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "${clip.sourceTitle} · 片段总长 ${formatFadeSeconds(clip.durationMs)}（默认 ${formatFadeSeconds(DEFAULT_CLIP_FADE_MS)}，可自由调短或加长）",
+                    fontSize = 11.sp,
+                    color = TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                FadeDurationEditorSection(
+                    title = "淡入时长（片头渐强）",
+                    currentMs = draftInMs,
+                    availableMs = maxInBudgetMs,
+                    textValue = inText,
+                    onTextChange = { raw ->
+                        val filtered = raw.filter { it.isDigit() || it == '.' }.take(6)
+                        if (filtered.count { it == '.' } <= 1) {
+                            inText = filtered
+                            val parsedSec = filtered.toDoubleOrNull()
+                            draftInMs = if (filtered.isBlank()) {
+                                0L
+                            } else if (parsedSec != null) {
+                                (parsedSec * 1000.0).roundToLong().coerceIn(0L, maxInBudgetMs)
+                            } else {
+                                draftInMs
+                            }
+                        }
+                    },
+                    onMsChange = ::setFadeIn
+                )
+
+                HorizontalDivider(color = StudioBorder)
+
+                FadeDurationEditorSection(
+                    title = "淡出时长（片尾渐弱）",
+                    currentMs = draftOutMs,
+                    availableMs = maxOutBudgetMs,
+                    textValue = outText,
+                    onTextChange = { raw ->
+                        val filtered = raw.filter { it.isDigit() || it == '.' }.take(6)
+                        if (filtered.count { it == '.' } <= 1) {
+                            outText = filtered
+                            val parsedSec = filtered.toDoubleOrNull()
+                            draftOutMs = if (filtered.isBlank()) {
+                                0L
+                            } else if (parsedSec != null) {
+                                (parsedSec * 1000.0).roundToLong().coerceIn(0L, maxOutBudgetMs)
+                            } else {
+                                draftOutMs
+                            }
+                        }
+                    },
+                    onMsChange = ::setFadeOut
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            draftInMs = 0L
+                            draftOutMs = 0L
+                            inText = formatFadeSecondsInput(0L)
+                            outText = formatFadeSecondsInput(0L)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, StudioBorder),
+                        contentPadding = PaddingValues(vertical = 7.dp, horizontal = 6.dp)
+                    ) {
+                        Text(
+                            text = "全部关闭",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val (symIn, symOut) = updateSymmetricClipFades(DEFAULT_CLIP_FADE_MS, clip.durationMs)
+                            draftInMs = symIn
+                            draftOutMs = symOut
+                            inText = formatFadeSecondsInput(symIn)
+                            outText = formatFadeSecondsInput(symOut)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.55f)),
+                        contentPadding = PaddingValues(vertical = 7.dp, horizontal = 6.dp)
+                    ) {
+                        Text(
+                            text = "默认首尾 ${formatFadeSeconds(DEFAULT_CLIP_FADE_MS)}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CyanPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val (finalIn, finalOut) = normalizeClipFades(draftInMs, draftOutMs, clip.durationMs)
+                    onApply(finalIn, finalOut)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanPrimary,
+                    contentColor = OnAccentLight
+                )
+            ) {
+                Text("应用")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FadeDurationEditorSection(
+    title: String,
+    currentMs: Long,
+    availableMs: Long,
+    textValue: String,
+    onTextChange: (String) -> Unit,
+    onMsChange: (Long) -> Unit
+) {
+    val sliderMaxMs = computeFadeSliderMaxMs(availableMs, currentMs)
+    val presets = listOf(0L, 500L, 1_000L, DEFAULT_CLIP_FADE_MS, 3_000L, 5_000L, 8_000L)
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+            Text(
+                text = if (currentMs > 0L) {
+                    "${formatFadeSeconds(currentMs)} / 可用 ${formatFadeSeconds(availableMs)}"
+                } else {
+                    "已关闭 · 可用 ${formatFadeSeconds(availableMs)}"
+                },
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = if (currentMs > 0L) CyanPrimary else TextMuted
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MiniSquareBtn(
+                symbol = "−",
+                enabled = currentMs > 0L
+            ) {
+                onMsChange(stepFadeDurationMs(currentMs, increase = false, maxMs = availableMs))
+            }
+            Slider(
+                value = currentMs.toFloat().coerceIn(0f, sliderMaxMs.toFloat()),
+                onValueChange = { rawMs ->
+                    val snapped = ((rawMs / FADE_ADJUST_STEP_MS.toFloat()).roundToLong() * FADE_ADJUST_STEP_MS)
+                        .coerceIn(0L, availableMs)
+                    onMsChange(snapped)
+                },
+                enabled = availableMs > 0L,
+                valueRange = 0f..sliderMaxMs.toFloat().coerceAtLeast(FADE_ADJUST_STEP_MS.toFloat()),
+                modifier = Modifier.weight(1f),
+                colors = SliderDefaults.colors(
+                    thumbColor = CyanPrimary,
+                    activeTrackColor = CyanPrimary,
+                    inactiveTrackColor = StudioBorder
+                )
+            )
+            MiniSquareBtn(
+                symbol = "+",
+                enabled = currentMs < availableMs
+            ) {
+                onMsChange(stepFadeDurationMs(currentMs, increase = true, maxMs = availableMs))
+            }
+        }
+
+        val typedSec = textValue.toDoubleOrNull()
+        val typedExceedsMax = typedSec != null && (typedSec * 1000.0).roundToLong() > availableMs
+        OutlinedTextField(
+            value = textValue,
+            onValueChange = onTextChange,
+            singleLine = true,
+            label = { Text("自定义秒数（0 ~ ${formatFadeSecondsInput(availableMs)}）", fontSize = 11.sp) },
+            suffix = { Text("秒", fontSize = 12.sp, color = TextSecondary) },
+            isError = typedExceedsMax,
+            supportingText = if (typedExceedsMax) {
+                {
+                    Text(
+                        text = "超过当前可用上限，将自动限制为 ${formatFadeSeconds(availableMs)}",
+                        fontSize = 10.sp,
+                        color = DangerRed
+                    )
+                }
+            } else null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            presets.forEach { presetMs ->
+                val enabled = presetMs <= availableMs
+                val selected = abs(currentMs - presetMs) < 10L
+                val shape = RoundedCornerShape(6.dp)
+                Surface(
+                    shape = shape,
+                    color = when {
+                        selected -> CyanPrimary
+                        enabled -> StudioSurfaceElevated
+                        else -> StudioSurfaceElevated.copy(alpha = 0.35f)
+                    },
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = when {
+                            selected -> CyanPrimary
+                            enabled -> StudioBorder
+                            else -> StudioBorder.copy(alpha = 0.45f)
+                        }
+                    ),
+                    modifier = Modifier
+                        .height(25.dp)
+                        .clip(shape)
+                        .clickable(enabled = enabled) { onMsChange(presetMs) }
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    ) {
+                        Text(
+                            text = if (presetMs == 0L) "关闭" else formatFadeSeconds(presetMs),
+                            fontSize = 11.sp,
+                            fontFamily = if (presetMs == 0L) FontFamily.Default else FontFamily.Monospace,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = when {
+                                selected -> OnAccentLight
+                                enabled -> TextPrimary
+                                else -> TextMuted.copy(alpha = 0.45f)
+                            },
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -2305,4 +3186,607 @@ private fun formatTimeTenths(ms: Long): String {
     val m = safe / 60_000L
     val remSec = (safe % 60_000L) / 1000.0
     return String.format(Locale.US, "%02d:%04.1f", m, remSec)
+}
+
+private fun formatFadeSeconds(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    return if (safe % 100L == 0L) {
+        String.format(Locale.US, "%.1fs", safe / 1000.0)
+    } else {
+        String.format(Locale.US, "%.2fs", safe / 1000.0)
+    }
+}
+
+private fun formatFadeSecondsCompact(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    return if (safe % 1000L == 0L) {
+        "${safe / 1000L}"
+    } else {
+        String.format(Locale.US, "%.1f", safe / 1000.0)
+    }
+}
+
+private fun formatFadeSecondsInput(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    return if (safe % 100L == 0L) {
+        String.format(Locale.US, "%.1f", safe / 1000.0)
+    } else {
+        String.format(Locale.US, "%.2f", safe / 1000.0)
+    }
+}
+
+private fun formatArrangerProjectTimestamp(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return runCatching {
+        SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(epochMs))
+    }.getOrDefault("")
+}
+
+private fun formatArrangerShortClock(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return runCatching {
+        SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(epochMs))
+    }.getOrDefault("")
+}
+
+// ============================================================================
+// Arranger Project Title Dialog & Multi-Project Save / Load Manager Dialog
+// (Aligned with Melody Studio's real-time auto-save & multi-project workflow)
+// ============================================================================
+
+@Composable
+private fun ArrangerEditTitleDialog(
+    currentTitle: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var input by remember(currentTitle) {
+        mutableStateOf(if (currentTitle == DEFAULT_ARRANGER_PROJECT_TITLE) "" else currentTitle)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioSurface,
+        title = {
+            Text(
+                text = "修改多轨工程名称",
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "工程名称会自动同步到本地存档列表，并在「合成新音轨」时作为默认音轨名。",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it.replace('\n', ' ').take(50) },
+                    singleLine = true,
+                    label = { Text("工程名称") },
+                    placeholder = { Text("例如：晴天 · 吉他与钢琴混剪") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val clean = input.trim().ifBlank { DEFAULT_ARRANGER_PROJECT_TITLE }
+                    onConfirm(clean)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanPrimary,
+                    contentColor = OnAccentLight
+                )
+            ) {
+                Text("确认", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ArrangerProjectManagerDialog(
+    arranger: ArrangerUiState,
+    onUpdateTitle: (String) -> Unit,
+    onNewBlankProject: () -> Unit,
+    onSaveProject: (overwriteCurrent: Boolean, customTitle: String?) -> Unit,
+    onLoadProject: (String) -> Unit,
+    onRestoreAutoSaveDraft: () -> Unit,
+    onRenameProject: (String, String) -> Unit,
+    onDeleteProject: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var titleInput by remember(arranger.currentProjectId) {
+        mutableStateOf(arranger.projectTitle)
+    }
+    LaunchedEffect(arranger.currentProjectId, arranger.projectTitle) {
+        if (titleInput != arranger.projectTitle) {
+            titleInput = arranger.projectTitle
+        }
+    }
+    val cleanTitle = titleInput.trim().ifBlank { DEFAULT_ARRANGER_PROJECT_TITLE }
+
+    var renamingProject by remember { mutableStateOf<ArrangerProjectSummary?>(null) }
+    var deletingProject by remember { mutableStateOf<ArrangerProjectSummary?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioSurface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "多轨自动存档与工程管理",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = EmeraldLossless.copy(alpha = 0.13f),
+                    border = BorderStroke(1.dp, EmeraldLossless.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "✓ 实时自动保存已开启",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldLossless,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 1. Current Project Auto-Save Status + Save / Save-As / New Blank
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StudioSurfaceElevated,
+                    border = BorderStroke(1.dp, StudioBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (arranger.lastAutoSavedAtMs > 0L) {
+                                "每次剪辑均实时原子落盘，切后台、重启或升级都不会丢进度（最近同步：${formatArrangerProjectTimestamp(arranger.lastAutoSavedAtMs)}）"
+                            } else {
+                                "放入音频片段后会自动生成本地存档并实时落盘保存，支持同时并行维护多份多轨工程"
+                            },
+                            fontSize = 10.5.sp,
+                            color = EmeraldLossless
+                        )
+                        Text(
+                            text = "切片直接引用本地工作台音轨，切换工程秒开且不重复占用存储空间。",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
+                        OutlinedTextField(
+                            value = titleInput,
+                            onValueChange = { raw ->
+                                val sanitized = raw.replace('\n', ' ').take(50)
+                                titleInput = sanitized
+                                onUpdateTitle(sanitized)
+                            },
+                            singleLine = true,
+                            label = { Text("当前工程名称（修改即自动同步）") },
+                            placeholder = { Text("例如：晴天 · 吉他与钢琴混剪") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (arranger.currentProjectId != null) {
+                                Button(
+                                    onClick = { onSaveProject(true, cleanTitle) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CyanPrimary,
+                                        contentColor = OnAccentLight
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(36.dp)
+                                ) {
+                                    Text(
+                                        text = "立即同步保存",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onSaveProject(false, "${cleanTitle}_副本") },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(36.dp)
+                                ) {
+                                    Text(
+                                        text = "另存新副本",
+                                        fontSize = 11.5.sp,
+                                        color = TextPrimary,
+                                        maxLines = 1
+                                    )
+                                }
+                            } else {
+                                Button(
+                                    onClick = { onSaveProject(false, cleanTitle) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CyanPrimary,
+                                        contentColor = OnAccentLight
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1.35f)
+                                        .height(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SaveAlt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "立即创建存档",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = onNewBlankProject,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Text(
+                                    text = "新建空白工程",
+                                    fontSize = 11.5.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Auto-Save Draft Quick Recovery Card
+                arranger.autoSaveDraftSummary?.let { autoDraft ->
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = AmberMastering.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, AmberMastering.copy(alpha = 0.42f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "自动保存快照：《${autoDraft.title}》",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AmberMastering,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${autoDraft.trackCount}轨 · ${autoDraft.clipCount}段 · ${formatTimeTenths(autoDraft.totalDurationMs)} · ${formatArrangerProjectTimestamp(autoDraft.updatedAtMs)}",
+                                    fontSize = 10.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            val restoreShape = RoundedCornerShape(7.dp)
+                            Surface(
+                                shape = restoreShape,
+                                color = AmberMastering.copy(alpha = 0.20f),
+                                border = BorderStroke(1.dp, AmberMastering),
+                                modifier = Modifier
+                                    .clip(restoreShape)
+                                    .clickable(onClick = onRestoreAutoSaveDraft)
+                            ) {
+                                Text(
+                                    text = "恢复草稿",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AmberMastering,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Saved Local Projects List (Parallel Save / Load)
+                HorizontalDivider(color = StudioBorder)
+                Text(
+                    text = "本地已保存工程 (${arranger.savedProjects.size})",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+
+                if (arranger.savedProjects.isEmpty()) {
+                    Text(
+                        text = "暂无已存工程。在下方添加音频片段后会自动生成存档并实时落盘保存，支持随时新建并切换多个工程并行制作。",
+                        fontSize = 11.5.sp,
+                        color = TextMuted
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        arranger.savedProjects.forEach { proj ->
+                            val isCurrent = proj.id == arranger.currentProjectId
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (isCurrent) CyanPrimary.copy(alpha = 0.10f) else StudioSurfaceElevated,
+                                border = BorderStroke(1.dp, if (isCurrent) CyanPrimary else StudioBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = "《${proj.title}》",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isCurrent) CyanPrimary else TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isCurrent) {
+                                                Text(
+                                                    text = "当前打开",
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = CyanPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = formatArrangerProjectTimestamp(proj.updatedAtMs),
+                                            fontSize = 10.sp,
+                                            color = TextMuted
+                                        )
+                                    }
+
+                                    Text(
+                                        text = "${proj.trackCount}条音轨 · ${proj.clipCount}个音频片段 · 总长 ${formatTimeTenths(proj.totalDurationMs)}",
+                                        fontSize = 10.5.sp,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (isCurrent) {
+                                            Surface(
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = EmeraldLossless.copy(alpha = 0.14f),
+                                                border = BorderStroke(1.dp, EmeraldLossless.copy(alpha = 0.5f)),
+                                                modifier = Modifier.height(28.dp)
+                                            ) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier.padding(horizontal = 10.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "✓ 编辑中",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = EmeraldLossless
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            val loadShape = RoundedCornerShape(7.dp)
+                                            Surface(
+                                                shape = loadShape,
+                                                color = CyanPrimary,
+                                                modifier = Modifier
+                                                    .height(28.dp)
+                                                    .clip(loadShape)
+                                                    .clickable { onLoadProject(proj.id) }
+                                            ) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier.padding(horizontal = 12.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "读取",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = OnAccentLight
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        val renameShape = RoundedCornerShape(7.dp)
+                                        Surface(
+                                            shape = renameShape,
+                                            color = StudioSurface,
+                                            border = BorderStroke(1.dp, StudioBorder),
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .clip(renameShape)
+                                                .clickable { renamingProject = proj }
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(horizontal = 9.dp)
+                                            ) {
+                                                Text(
+                                                    text = "重命名",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = TextPrimary
+                                                )
+                                            }
+                                        }
+
+                                        Spacer(modifier = Modifier.weight(1f))
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除此工程",
+                                            tint = DangerRed,
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable { deletingProject = proj }
+                                                .padding(3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontWeight = FontWeight.Bold, color = CyanPrimary)
+            }
+        }
+    )
+
+    // Rename Saved Project Sub-Dialog
+    renamingProject?.let { targetProj ->
+        var newName by remember(targetProj.id) { mutableStateOf(targetProj.title) }
+        AlertDialog(
+            onDismissRequest = { renamingProject = null },
+            containerColor = StudioSurface,
+            title = {
+                Text("重命名已存工程", fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it.replace('\n', ' ').take(50) },
+                    singleLine = true,
+                    label = { Text("新工程名称") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = newName.trim().ifBlank { DEFAULT_ARRANGER_PROJECT_TITLE }
+                        onRenameProject(targetProj.id, trimmed)
+                        if (targetProj.id == arranger.currentProjectId) {
+                            titleInput = trimmed
+                        }
+                        renamingProject = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CyanPrimary,
+                        contentColor = OnAccentLight
+                    )
+                ) {
+                    Text("确认重命名")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingProject = null }) {
+                    Text("取消", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Delete Saved Project Confirmation Sub-Dialog
+    deletingProject?.let { targetProj ->
+        AlertDialog(
+            onDismissRequest = { deletingProject = null },
+            containerColor = StudioSurface,
+            title = {
+                Text("删除本地工程存档？", fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                Text(
+                    text = "确定删除多轨工程《${targetProj.title}》吗？删除后无法恢复该编排存档（单曲工作台里的原始音频文件不会被删除）。",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteProject(targetProj.id)
+                        deletingProject = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DangerRed,
+                        contentColor = OnAccentLight
+                    )
+                ) {
+                    Text("确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProject = null }) {
+                    Text("取消", color = TextSecondary)
+                }
+            }
+        )
+    }
 }

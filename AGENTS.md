@@ -4,65 +4,90 @@
 
 ---
 
-## 一、项目定位与核心协作准则
+## 一、项目定位、技术基线与协作铁律
 
 1. **产品定位**：
    - **SoundTracker** 是一款 **100% 纯客户端离线运行** 的 Android 专业音频工作站与乐器打谱应用（无任何后端服务或云端上传）。
-   - 核心四大能力域：**单曲 AI 伴奏提取 / 实时移调变速 / 母带防破音放大**、**乐器打谱与印刷级矢量五线谱工坊（含 SF2 真实采样合成）**、**1~10 轨切片混剪编曲台**、**微信直享与 GitHub Release 二进制增量差分更新（`.stpatch`）**。
+   - 核心四大能力域：**单曲 AI 伴奏提取 / 实时移调变速 / 母带防破音放大**、**乐器打谱与印刷级矢量五线谱工坊（含 SF2 真实采样合成）**、**1~10 轨切片混剪编曲台（含可调淡化与多工程管理）**、**微信直享与 GitHub Release 二进制增量差分更新（`.stpatch`）**。
    - 全面适配 **Android 手机（竖屏/横屏）、折叠屏与 Android 平板（横屏/竖屏）**。
-2. **执行与交付铁律**：
-   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（采样音色库）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积超过 200 MB 已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
+2. **技术栈基线**：
+   - **Android / Kotlin**：`AGP 8.7.3`、`Kotlin 2.0.21`（Compose Compiler Plugin）、`compileSdk = 35`、`targetSdk = 35`、`minSdk = 26`、`Java 17`。
+   - **UI 与音频框架**：Jetpack Compose（`compose-bom:2024.10.01` + Material3 + `material-icons-extended`）、Media3 `ExoPlayer 1.5.0`、WorkManager `2.10.0`。
+   - **Native C++17 / NDK**：`NDK 27.2.12479018`、`CMake 3.22.1`、目标 ABI 仅 `arm64-v8a` 与 `armeabi-v7a`；核心三方库含预编译 `ONNX Runtime`、`Rubber Band v4.0.0`（静态库）、`libmp3lame`（静态库）、`signalsmith-linear`（FFT）、`TinySoundFont`（`tsf.h`）。
+3. **执行与交付铁律**：
+   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.3 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
    - **按指令决定是否安装真机与发布**：
      - 仅当用户要求安装到连接的手机/平板时执行 `adb install -r build/SoundTracker.apk`；若用户说明“只编译打包、不安装”，则只生成 `build/SoundTracker.apk`。
      - 未经用户明确要求，**不要擅自执行 `git commit`、`git push` 或 `./scripts/publish_release.sh` 发版**。
+   - **大文件导航规范**：核心源码体量较大（`MelodyStudioScreen.kt` ~10k 行、`StudioViewModel.kt` ~6.9k 行、`StaffScoreEngraver.kt` ~5.8k 行、`StudioScreen.kt` ~5.2k 行、`ArrangerScreen.kt` ~3.8k 行、`melody_synth.cpp` ~2.5k 行），修改前应优先用 `rg` 精准定位行号再分段读取，避免盲目整文件通读。
 
 ---
 
 ## 二、项目架构与源码模块地图
 
-### 1. 全局入口与状态中枢
+### 1. 全局入口、Manifest 约定与状态中枢
+- `app/src/main/java/com/soundtracker/app/SoundTrackerApp.kt`：
+  - 全局 `Application`；冷启动异步执行 `SessionWorkspaceManager.performColdStartSweep`（清空 `cacheDir/workspace_tmp`）、`NativeAudioEngine.cleanupLegacyModelCache` 与 `AppUpdateManager.cleanupInstalledOrStaleApks`。
 - `app/src/main/java/com/soundtracker/app/MainActivity.kt`：
-  - 应用唯一 Activity；承载顶部品牌与存储占用清理胶囊、底部三大主工作台切换栏（`单曲处理` / `乐器打谱` / `多轨剪辑`）、系统 SAF 文件导入/导出 ActivityResultLauncher，以及所有状态回调绑定。
+  - 应用唯一 Activity（`launchMode="singleTop"`）；承载顶部品牌与存储占用清理胶囊、底部三大主工作台切换栏（`单曲处理` / `乐器打谱` / `多轨剪辑`）、系统 SAF 文件导入/导出 ActivityResultLauncher、外部 `ACTION_VIEW` / `ACTION_SEND`（音频及 `.stscore.json` 乐谱）拉起路由，以及 `onPause()` / `onStop()` 同步落盘钩子。
+- `app/src/main/AndroidManifest.xml` & `app/src/main/res/xml/file_paths.xml`：
+  - `MainActivity` 声明了 `android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden"`（**旋转或折叠切换不会重建 Activity**，布局响应式依赖 Compose `BoxWithConstraints`）；配置 `largeHeap="true"`、`allowBackup="false"`；`FileProvider` 暴露三条共享路径：`cache/wechat_share_staging/`、`cache/apk_updates/`、`files/workspace_tracks/`。
+- `app/src/main/java/com/soundtracker/app/service/SessionLifecycleService.kt`：
+  - 历史 Manifest 兼容空桩；自动划后台清空音频功能已按产品需求关闭，所有用户音轨与工程均持久化由用户自主管理。
 - `app/src/main/java/com/soundtracker/app/ui/StudioViewModel.kt`：
-  - 全局单一数据源（Single Source of Truth：`StateFlow<StudioUiState>`），统一编排音频解码、AI 分离、实时预览、乐器打谱编辑、30+ 步 Undo/Redo 快照栈、防抖自动保存、多轨混音合成与分享导出。
+  - 全局单一数据源（Single Source of Truth：`StateFlow<StudioUiState>`），统一编排音频解码、AI 分离、实时预览、乐器打谱编辑、30 步 Undo/Redo 快照栈、防抖原子自动保存、多轨混音合成、多工程切换、分享导出与 OTA 更新。
 
-### 2. 单曲处理工坊（`ui/StudioScreen.kt` + `audio/` + `dsp/`）
+### 2. 单曲处理工坊（`ui/StudioScreen.kt` + `audio/` + `dsp/` + `cpp/`）
 - `audio/NetEaseCloudMusicManager.kt`：扫描本地网易云音乐目录，端侧通过 AES-128 元数据解包与 RC4 流解密无损还原原生 FLAC / MP3，零重编码损耗。
 - `audio/AudioCodecHelper.kt`：基于 Android `MediaExtractor` + `MediaCodec` + `MediaMuxer` 的全格式本地音视频解码与 M4A (AAC 256kbps) 硬件编码导出。
-- `audio/RealtimePitchAudioProcessor.kt`：挂载于 Media3 `ExoPlayer` 音频管线的实时移调（半音）与 1 BPM 精度无级变速处理器（「边听边调」零等待预览）。
+- `audio/RealtimePitchAudioProcessor.kt`：同时提供挂载于 Media3 `ExoPlayer` 自定义音频管线的两大「边听边调」实时处理器：
+  - `RealtimePitchAudioProcessor`：实时半音移调与 1 BPM 精度无级变速（桥接 C++ `RealtimePitchShifter`）；
+  - `RealtimeVolumeAudioProcessor`：实时母带防破音音量放大（桥接 C++ `RealtimeVolumeMaximizer`）。
 - `dsp/NativeAudioEngine.kt` + `app/src/main/cpp/`：JNI 桥接层（`soundtracker_jni.cpp`）与 C++17 核心 DSP 引擎：
-  - `vocal_separator.cpp`：ONNX Runtime C API 驱动双模型伴奏提取（`inst_hq5_fp16weights.onnx` 全频段去人声 + `htdemucs_ft_vocals_fp16weights.onnx` 混合时频 Transformer + 双模型分频融合）。
-  - `pitch_shifter.cpp`：自动 BPM 瞬态梳状滤波测速 + Rubber Band v4.0.0 (`R3 Finer` 多分辨率引擎) 离线高精度移调变速。
-  - `loudness_maximizer.cpp`：ITU-R BS.1770-4 `LUFS` 响度与 4x 超采样真峰值（`dBTP`）测量 + `-0.2 dBTP` 余量 5ms 前瞻立体声联动防破音限幅器（实时与离线同源）。
+  - `vocal_separator.cpp`：ONNX Runtime C API + `signalsmith-linear/fft.h` 驱动双模型伴奏提取（`inst_hq5_fp16weights.onnx` 全频段去人声 + `htdemucs_ft_vocals_fp16weights.onnx` 混合时频 Transformer + 双模型分频融合）。
+  - `loudness_maximizer.cpp`：综合音频分析 `analyzeAudio`（ITU-R BS.1770-4 `LUFS`、4x 超采样真峰值 `dBTP`、20 频带对数谱通量梳状滤波自动 **BPM 测速**、12 维 **HPCP 色度调性检测**供打谱同步参考曲调号、波形包络峰值），以及离线 `boostVolumeTransparent` 与实时 `RealtimeVolumeMaximizer`（`-0.2 dBTP` 余量 5ms 前瞻立体声联动防破音限幅器）。
+  - `pitch_shifter.cpp`：基于 Rubber Band v4.0.0（`R3 Finer` 多分辨率引擎）的离线双趟 `pitchShiftPolyphonic` 与低延迟流式 `RealtimePitchShifter` 移调变速。
   - `mp3_encoder.cpp`：静态编译 `libmp3lame` 输出 320kbps CBR 高品质 MP3；`wav_io.cpp` 负责 16-bit TPDF 三角概率密度抖动无损 WAV 读写。
 
 ### 3. 乐器打谱与五线谱工坊（`melody/` + `ui/MelodyStudioScreen.kt` + `cpp/melody_synth.cpp`）
 - `melody/MelodyModels.kt`：
   - 统一高精度符号时间轴：`TICKS_PER_BEAT = 240`（四分音符），`TICKS_PER_STEP = 60`（十六分音符）。
-  - 核心数据结构：`StudioInstrument`（11 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
+  - 核心数据结构：`StudioInstrument`（11 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯；其中指弹贝斯单谱表使用实音低音谱号 `Bass Clef` 并默认路由至下行谱表）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
 - `melody/MelodyKeySignature.kt`：完整五度圈大小调（`-7♭ ~ 0 ~ +7♯`）、中途转调事件 `ScoreKeySignatureEvent`，以及小节内临时升降还原号（`♯ / ♭ / ♮`）推导状态机。
-- `melody/MelodyChords.kt`：谱表上方字母和弦标记 `ScoreChordSymbol`、跟随当前生效调号（含中途转调）的顺阶三和弦/顺阶七和弦智能推荐器、通用字母和弦文本解析器（`parseChordSymbol`，支持升降根音、大小七/属七/减七/半减七/挂留/加九/扩展音与 `/Bass` 斜杠转位）及 `G2~E4` 温暖伴奏声部排布器。
-- `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `MelodyExpressionCompiler`**（将谱面音符、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听与离线 WAV 导出）。
+- `melody/MelodyChords.kt`：谱表上方字母和弦标记 `ScoreChordSymbol`、跟随当前生效调号（含中途转调）的顺阶三和弦/顺阶七和弦智能推荐器、通用字母和弦文本解析器（`parseChordSymbol`，支持升降根音、大小七/属七/减七/半减七/挂留/加九/扩展音与 `/Bass` 斜杠转位）及温暖伴奏声部排布器（支持自动适配高音/低音乐器路由）。
+- `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `MelodyExpressionCompiler`**（将谱面音符、连线滑音/柔弓/颤音表现力参数、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听与离线 WAV 导出）。
 - `melody/StaffScoreEngraver.kt`：
   - 三端同源五线谱排版与渲染引擎：支持**整页多行纵向滚动谱（`PAGE_SCROLL`）**、**单行横向卷轴谱（`SINGLE_STRIP`）**以及 **A4 印刷级纯矢量 PDF（`exportScoreToPdfFile`）**。
-  - 支持可选双行钢琴大谱表（`Grand Staff`，含行首古典花括号联谱号 `{`）、上下行独立补齐休止符与符干方向、单点空白智能拍位四舍五入吸附与可拖拽红虚线水滴游标（`mapPageTouchToTickAndStaff` / `mapTouchToTickAndStaff` + 实时拍位气泡 + `◀ [小节:拍] ▶` 步进微调胶囊），以及多层记号垂直防碰撞排版。
+  - 支持可选双行钢琴大谱表（`Grand Staff`，含行首古典花括号联谱号 `{`）与单行低音谱表（指弹贝斯）、上下行独立补齐休止符与符干方向、单点空白智能拍位四舍五入吸附与可拖拽红虚线水滴游标（`mapPageTouchToTickAndStaff` / `mapTouchToTickAndStaff` + 实时拍位气泡 + `◀ [小节:拍] ▶` 步进微调胶囊），以及多层记号垂直防碰撞排版。
 - `melody/MelodyProjectRepository.kt`：版本化 `.stscore.json` 本地多项目存档管理、跨设备导入导出，以及防杀进程丢数据的实时防抖自动保存草稿（`__autosave_draft__`）。
-- `melody/KeyboardLayoutPreferences.kt`：按 `(手机/平板 × 横竖屏 × 单/双排键盘)` 组合键独立持久化键盘高度、宽度占比、琴键宽度、八度滚动位置与双排折叠状态。
-- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
+- `melody/KeyboardLayoutPreferences.kt`：通过 `SharedPreferences` 按 `(手机/平板 × 横竖屏 × 单/双排键盘)` 组合键独立持久化键盘高度、宽度占比、琴键宽度、八度滚动位置与双排折叠状态，以及防误触配置。
+- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐柔弓起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
 
 ### 4. 多轨切片与混剪工作台（`arranger/` + `ui/ArrangerScreen.kt` + `cpp/multi_track_mixer.cpp`）
-- 支持 1~10 条弹性音轨、双指缩放时间轴（`6 ~ 120 dp/s`）、中心指针分割、左右裁剪把手、跨轨拖拽磁吸、单段音量与首尾淡入淡出、30 步撤销重做。
-- 底层 `multi_track_mixer.cpp` 使用 POSIX `pread` 无锁随机读取文件切片直推单路 `AudioTrack`，杜绝多轨相位漂移与切口爆音。
+- `arranger/ArrangerModels.kt`：支持 1~10 条弹性音轨、双指缩放时间轴（`6 ~ 120 dp/s`）、中心指针分割、左右裁剪把手、跨轨拖拽磁吸、单段音量、`30` 步撤销重做，以及**可调余弦淡入/淡出系统**（默认 `2.0s`，支持单边最长达到片段完整时长、重叠淡化按比例归一化、`0.1s` 步进与动态滑块上限；底部检查器拆分为 `裁剪/位置`、`音量`、`淡入淡出` 独立子页签与精细弹窗，波形区同步绘制余弦衰减曲线）。
+- `arranger/ArrangerProjectRepository.kt`：对齐乐器打谱的**多工程本地存档与实时自动保存仓库**（`filesDir/arranger_projects/proj_<id>.starranger.json` + `autosave_latest.starranger.json`，`tmp` + `fsync` + 原子 `rename`）；顶栏展示可编辑工程名与 `✓ 已存·工程` 实时同步胶囊，支持多工程并行的新建空白工程、立即同步保存、另存副本、一键读取切换、重命名与删除。
+- `arranger/MultiTrackRealtimePlayer.kt` + `cpp/multi_track_mixer.cpp`：Kotlin 侧 `AudioTrack` 低延迟推流线程 + C++ POSIX `pread` 无锁随机读取文件切片引擎，杜绝多轨相位漂移与切口爆音，实时与离线同源支持单边超半长完整余弦淡入/淡出曲线及零淡化 `~1.45ms` 防爆音微斜坡。
 
-### 5. 存储管理与应用内增量更新（`storage/` + `update/` + `scripts/`）
-- `storage/SessionWorkspaceManager.kt` & `ShareCleanupWorker.kt`：管理工作台文件、导出目录及微信后台上传宽限期延迟清理。
-- `update/AppUpdateManager.kt` & `ApkDeltaPatcher.kt`：检测 GitHub Releases（`cli117/SoundTracker`），优先匹配当前已安装 APK 的 SHA-256 下载 `STPATCH1` 二进制增量差分包（仅几 MB）在端侧流式合成完整签名 APK，支持官方直连与国内加速通道自动降级。
+### 5. 存储管理、持久化目录地图与应用内增量更新（`storage/` + `update/` + `scripts/`）
+- `storage/SessionWorkspaceManager.kt` & `ShareCleanupWorker.kt`：管理工作台音轨、导出目录、多轨非 WAV 持久化解码缓存与微信后台上传宽限期延迟清理。
+- `update/AppUpdateManager.kt` & `ApkDeltaPatcher.kt`：检测 GitHub Releases（`cli117/SoundTracker`），优先匹配当前已安装 APK 的 SHA-256 下载 `STPATCH1` 二进制增量差分包（约 `2~5 MiB`，节省 `>98%` 流量）在端侧流式合成完整签名 APK，支持官方直连与国内加速通道自动降级。
+- **应用私有目录与持久化边界表（改存储/清理前必核对）**：
+  | 路径 | 生命周期 | 用途说明 |
+  |---|---|---|
+  | `filesDir/workspace_tracks/` + `workspace_tracks_index.json` | 持久（仅用户手动清理） | 单曲处理工作台的所有音频文件与元数据索引 |
+  | `filesDir/melody_projects/` | 持久 | 乐器打谱多工程 `proj_<id>.stscore.json` 与 `autosave_latest.stscore.json` |
+  | `filesDir/arranger_projects/` | 持久 | 多轨剪辑多工程 `proj_<id>.starranger.json` 与 `autosave_latest.starranger.json` |
+  | `filesDir/arranger_pcm_cache/` | 持久（随源音轨删除清理孤儿，缺失可自愈） | 多轨非 WAV 音轨解码后的 `arranger_pcm_<trackId>.wav` 切片底稿 |
+  | `SharedPreferences`（`KeyboardLayoutPreferences`） | 持久 | 按设备与横竖屏保存键盘宽高/滚动位置与防误触档位 |
+  | `cacheDir/workspace_tmp/` | **冷启动自动清空** | 临时解码/导出/PDF 中转缓冲，**绝不可存放需要跨重启保留的数据** |
+  | `cacheDir/wechat_share_staging/` | 延迟自动清理（`ShareCleanupWorker`） | 微信直享 / 系统分享临时中转文件 |
+  | `cacheDir/apk_updates/` | 安装后下次启动自动清理 | OTA 下载的 APK 与 `.stpatch` 临时文件 |
 
 ---
 
-## 三、构建、真机调试与发版命令
+## 三、构建、单元测试、真机调试与发版命令
 
-### 1. 环境变量与标准编译命令
+### 1. 环境变量、编译与单元测试
 仓库自带本地 JDK 17（`.tools/jdk`）与 Android NDK（`.tools/android-ndk`，已在 `app/build.gradle.kts` 绑定 `ndkPath`）。每次执行 Gradle 命令前请先导出环境变量：
 
 ```bash
@@ -72,12 +97,15 @@ export ANDROID_HOME="/Users/bytedance/Library/Android/sdk"
 # 编译 Release 优化包（assembleRelease 会自动拷贝产物至 build/SoundTracker.apk）
 ./gradlew assembleRelease
 
-# 编译检查 / 运行单元测试
+# 运行 JVM 单元测试
 ./gradlew testDebugUnitTest
 ```
 
-- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `260 MB`）。
+- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `261 MB`）。
 - **签名说明**：`app/build.gradle.kts` 中 `release` 构建显式配置了 `signingConfig = signingConfigs.getByName("debug")`，既支持 `adb install -r` 直接覆盖安装，也保证本地安装与 OTA 差分更新包签名严格一致，**请勿擅自修改签名配置**。
+- **单元测试体系与约束**：
+  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/StringsExpressionCompileTest.kt`。
+  - `app/build.gradle.kts` **仅引入纯 `junit:junit:4.13.2`（无 Robolectric / Mockito）**，因此单测中调用 `org.json.JSONObject`、`android.net.Uri` 或 `android.content.Context` 会抛出 `Method ... not mocked`。新增核心算法（淡化、编排、指纹、表达式编译、调号/和弦推导等）应保持纯 Kotlin 无 Android 依赖，以便直接纳入 `testDebugUnitTest`。
 
 ### 2. 真机 / 平板连接与调试命令（仅在用户要求安装或调试时执行）
 ```bash
@@ -87,7 +115,7 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 # 查看已连接设备（若同时连有手机与平板，后续命令加 -s <serial>）
 "$ADB" devices -l
 
-# 覆盖安装并保留应用内数据与乐谱存档
+# 覆盖安装并保留应用内数据、乐谱与多轨工程存档
 "$ADB" install -r build/SoundTracker.apk
 
 # 启动应用主界面
@@ -98,13 +126,13 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 ```
 
 ### 3. GitHub Release 增量差分发版流程（仅在用户明确要求 release 时执行）
-1. 在 `app/build.gradle.kts` 中递增 `versionCode`（如 `111 -> 112`）与 `versionName`（如 `"1.1.1" -> "1.1.2"`）。
-2. 提交并推送代码到 `main` 分支。
-3. 执行一键发版脚本：
+1. 在 `app/build.gradle.kts` 中递增 `versionCode`（如 `116 -> 117`）与 `versionName`（如 `"1.1.6" -> "1.1.7"`）。
+2. 提交并推送代码到 `main` 分支（确保 APK 内嵌的 VCS commit SHA 与 Release 指向一致）。
+3. 执行一键发版脚本（可传自定义 Release Notes 参数）：
    ```bash
    ./scripts/publish_release.sh
    ```
-   该脚本会自动拉取最近两个已发布版本的历史 APK 到 `build/releases_archive/`，调用 `scripts/make_apk_patch.py` 生成并自校验 `.stpatch` 二进制差分包与 `update-manifest.json`，最后通过 `gh release` 一并上传至 `cli117/SoundTracker`。
+   该脚本会自动拉取最近两个已发布版本的历史 APK 到 `build/releases_archive/`，重新构建 `assembleRelease`，调用 `scripts/make_apk_patch.py` 生成并自校验 `.stpatch` 二进制差分包与 `update-manifest.json`，最后通过 `gh release` 一并上传至 `cli117/SoundTracker`。
 
 ---
 
@@ -115,9 +143,9 @@ ADB="$ANDROID_HOME/platform-tools/adb"
      - `StudioBg` (`#F5F2EA` 暖羊皮纸背景)、`StudioSurface` (`#FAF8F3` 暖象牙卡片)、`StudioSurfaceElevated` (`#EDE9DF` 暖砂内嵌底)、`StudioBorder` (`#E0DBD0` 1dp 细石线边框)；五线谱画布纸底固定使用 `#FAF7F0`。
      - `CyanPrimary`（实际为赤陶主色 `#C96442`）、`VioletAccent`（实际为深浓咖墨色 `#1F1E1B`）、`EmeraldLossless`（鼠尾草绿 `#2D6A4F`）、`WarmUmber`（暖棕 `#7D533E`）、`AmberMastering`（暖赭黄铜 `#B56E22`）、`DangerRed`（赤陶红 `#B83A32`）。
 2. **恒定高度零跳动 & 手机/平板全布局紧凑适配**：
-   - 工具栏、控制坞与参数面板在切换状态（如播放/停止、选中音符/未选中、开启连音/连线）时应保持恒定高度，避免五线谱或时间轴上下跳动导致误触。
+   - 工具栏、控制坞与参数面板在切换状态（如播放/停止、选中音符/片段/未选中、开启连音/连线）时应保持恒定高度，避免五线谱或时间轴上下跳动导致误触。
    - **Compose 顶栏/工具栏防挤压规范**：当同一 `Row` 左侧为自适应标题（`Modifier.weight(1f)`）、右侧为可横滑胶囊组时，右侧容器**必须先加 `.widthIn(max = ...)` 再加 `.horizontalScroll(rememberScrollState())`**（Modifier 顺序不可颠倒），否则 `horizontalScroll` 的无限固有宽度会在窄屏手机上把左侧 `weight(1f)` 标题挤压为 `0px`。
-   - 打谱模块需同时兼顾：`平板横屏（宽屏双栏/单行工具坞）`、`平板竖屏`、`手机竖屏`、`手机横屏（短高度紧凑模式 isShortLandscape）` 以及 `单排/双排钢琴键盘` 与 `全屏看谱（收起键盘）` 模式。
+   - 打谱与多轨模块需同时兼顾：`平板横屏（宽屏双栏/单行工具坞）`、`平板竖屏`、`手机竖屏`、`手机横屏（短高度紧凑模式 isShortLandscape）` 以及 `单排/双排钢琴键盘` 与 `全屏看谱（收起键盘）` 模式。
 3. **乐器打谱模块「四端同源 · 全链路闭环」规范**：
    凡在「乐器打谱」模块新增或修改任何记谱特性，**必须一次性打通以下 5 个环节**：
    1. **屏幕五线谱渲染与点按交互**：`StaffScoreEngraver` 的 `PAGE_SCROLL`（整页谱）与 `SINGLE_STRIP`（单行谱）均正确绘制并生成 `StaffHitTarget` 支持点选修改/删除；
@@ -158,3 +186,8 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 8. **【自然衰减乐器 `noteOff` 失效与空拍嗡嗡拖尾坑】`isVoiceReleasable` 误杀打击/弹拨乐器 & 纯正弦尾音合唱拍频**：
    - **根因**：`GeneralUser GS` 中钢琴、电钢、钢片琴、贝斯、吉他、竖琴、八音盒、马林巴的 SF2 `sustainVolEnv` 天生为 `960~1000`（`ampenv.sustain <= 0.0001f`），起音即进入 `TSF_SEGMENT_DECAY`。若 `isVoiceReleasable()` 盲目排除 `segment == DECAY && sustain <= 0.0001f`，会导致松键、空拍休止符与跳音（Staccato）的 `noteOff` 全部失效，长循环采样（如钢片琴 5~8.8s 纯正弦尾音）持续叠音嗡嗡作响；此外纯正弦钟声叠加 LFO 合唱也会产生低频拍频。
    - **防回归**：`melody_synth.cpp` 中的 `isVoiceReleasable()` 必须仅对原始持续音区（`v->region->ampenv.sustain > 0.01f`，如弦乐/长笛/萨克斯）才将 `DECAY + sustain<=0.0001f` 视为已释放；新增类似钢片琴的打击乐 SF2 Preset 时，必须在 `prepareLoadedSoundFontPresets` 校准合理的自然衰减与毛毡制音释放时长，并避免给纯钟声/木琴类音色叠加 LFO 合唱。
+9. **【多轨多工程自动保存与缓存自愈坑】跨工程撤销串改 & 播放刷新循环写盘 & 非 WAV 缓存丢失**：
+   - **防回归**：
+     - 切换、新建或删除当前多轨工程前必须先同步执行 `flushArrangerAutoSaveImmediate()` 再清空 `arrangerUndoStack` / `arrangerRedoStack`，避免在新工程误触撤销把旧工程切片覆盖写入；
+     - `ArrangerProjectRepository.computeContentFingerprint` 必须排除 `isPlaying`、`playheadMs`、`canUndo`、`canRedo`、`lastAutoSavedAtMs`、`savedProjects`、`autoSaveDraftSummary`，防止 `40fps` 播放刷新或保存后列表刷新引发递归写盘；
+     - 非 WAV 音频送入多轨的解码 WAV 必须落在持久目录 `filesDir/arranger_pcm_cache/`（严禁放回冷启动会清空的 `cacheDir/workspace_tmp/`），读取或恢复工程时若缓存缺失且源音轨仍在，需保留切片预览并在后台自动重建。

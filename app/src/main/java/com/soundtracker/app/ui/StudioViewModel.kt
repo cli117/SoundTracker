@@ -12,12 +12,15 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.soundtracker.app.arranger.ARRANGER_SAMPLE_RATE
 import com.soundtracker.app.arranger.AppWorkspaceMode
 import com.soundtracker.app.arranger.ArrangerClip
+import com.soundtracker.app.arranger.ArrangerProjectRepository
 import com.soundtracker.app.arranger.ArrangerSnapshot
 import com.soundtracker.app.arranger.ArrangerTrack
 import com.soundtracker.app.arranger.ArrangerUiState
+import com.soundtracker.app.arranger.DEFAULT_ARRANGER_PROJECT_TITLE
 import com.soundtracker.app.arranger.MAX_ARRANGER_TRACKS
 import com.soundtracker.app.arranger.MIN_CLIP_DURATION_MS
 import com.soundtracker.app.arranger.MultiTrackRealtimePlayer
+import com.soundtracker.app.arranger.normalizeClipFades
 import com.soundtracker.app.audio.AudioCodecHelper
 import com.soundtracker.app.audio.NetEaseCloudMusicManager
 import com.soundtracker.app.audio.NetEaseLocalTrack
@@ -389,6 +392,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private var autoSaveDebounceJob: Job? = null
 
+    @Volatile
+    private var lastPersistedArrangerContentFp: Int =
+        ArrangerProjectRepository.computeContentFingerprint(_uiState.value.arranger)
+
+    @Volatile
+    private var lastPersistedArrangerSessionFp: Int =
+        ArrangerProjectRepository.computeSessionFingerprint(_uiState.value.arranger)
+
+    @Volatile
+    private var lastObservedArrangerContentFp: Int = lastPersistedArrangerContentFp
+
+    @Volatile
+    private var hasPendingArrangerAutoSaveFlush: Boolean = false
+
+    private var arrangerAutoSaveDebounceJob: Job? = null
+
     init {
         // Restore saved Melody Studio projects, touch-guard config & latest auto-saved active score on cold start
         runCatching {
@@ -440,6 +459,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.collect { state ->
                 syncRealtimePreviewProcessor(state)
                 onMelodyStateObservedForAutoSave(state.melody)
+                onArrangerStateObservedForAutoSave(state.arranger)
             }
         }
 
@@ -495,6 +515,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             preparePlayerForTrack(first, seekMs = 0L, playImmediately = false)
             backfillMissingTrackKeySignatures(restored)
         }
+        restoreArrangerAutoSave(restored)
+        SessionWorkspaceManager.cleanupOrphanArrangerPcmCache(
+            appContext,
+            restored.map { it.id }.toSet()
+        )
         refreshStorageInfo()
 
         // Silent non-blocking GitHub Release update check after initial UI settles
@@ -582,10 +607,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onAppPaused() {
         flushMelodyAutoSaveImmediate()
+        flushArrangerAutoSaveImmediate()
     }
 
     fun onAppBackgrounded() {
         flushMelodyAutoSaveImmediate()
+        flushArrangerAutoSaveImmediate()
     }
 
     private fun backfillMissingTrackKeySignatures(tracksToCheck: List<SessionTrack>) {
@@ -1708,19 +1735,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val freedBytes = SessionWorkspaceManager.deleteStoredResources(appContext, filePaths)
         val remaining = state.tracks.filterNot { it.audioFile.absolutePath in filePaths || !it.audioFile.exists() }
         val remainingIds = remaining.map { it.id }.toSet()
+        val remainingById = remaining.associateBy { it.id }
         val nextSelectedTrack = remaining.firstOrNull { it.id == state.selectedTrackId } ?: remaining.firstOrNull()
         val nextBpm = nextSelectedTrack?.metrics?.detectedBpm?.roundToInt()?.coerceIn(45, 220) ?: 120
 
+        val tracksToRehydrate = linkedMapOf<String, SessionTrack>()
         val cleanedArrangerTracks = state.arranger.tracks.map { aTrack ->
             aTrack.copy(
-                clips = aTrack.clips.filter { clip ->
-                    clip.sourceTrackId in remainingIds && clip.wavFile.exists() && clip.wavFile.absolutePath !in filePaths
+                clips = aTrack.clips.mapNotNull { clip ->
+                    if (clip.sourceTrackId !in remainingIds) return@mapNotNull null
+                    val backingStillExists = clip.wavFile.exists() && clip.wavFile.absolutePath !in filePaths
+                    if (backingStillExists) {
+                        clip
+                    } else {
+                        val srcTrack = remainingById[clip.sourceTrackId] ?: return@mapNotNull null
+                        if (!srcTrack.audioFile.exists()) return@mapNotNull null
+                        if (srcTrack.audioFile.extension.equals("wav", ignoreCase = true)) {
+                            clip.copy(wavFile = srcTrack.audioFile)
+                        } else {
+                            tracksToRehydrate[srcTrack.id] = srcTrack
+                            clip.copy(wavFile = SessionWorkspaceManager.arrangerBackingWavFile(appContext, srcTrack.id))
+                        }
+                    }
                 }
             )
         }
         val cleanedSelectedClipId = state.arranger.selectedClipId?.takeIf { cid ->
             cleanedArrangerTracks.any { t -> t.clips.any { it.id == cid } }
         }
+        SessionWorkspaceManager.cleanupOrphanArrangerPcmCache(appContext, remainingIds)
 
         val switchedTrack = nextSelectedTrack?.id != state.selectedTrackId
         _uiState.update {
@@ -1744,6 +1787,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         arrangerPlayer.clearReaderCache()
         syncArrangerPlayerSchedule()
+        if (tracksToRehydrate.isNotEmpty()) {
+            rehydrateMissingArrangerBackingWavs(tracksToRehydrate.values.toList())
+        }
         syncRealtimePreviewProcessor()
         refreshStorageInfo()
         val freedMb = String.format(Locale.US, "%.1f MB", freedBytes / (1024.0 * 1024.0))
@@ -1762,7 +1808,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         highResPeaksCache.clear()
         loadedPlayerFilePath = null
         SessionWorkspaceManager.wipeSessionWorkspace(appContext)
+        ArrangerProjectRepository.clearAutoSave(appContext)
         val freshTrack = ArrangerTrack(name = "音轨 1", colorIndex = 0)
+        val freshArranger = ArrangerUiState(
+            tracks = listOf(freshTrack),
+            selectedTrackId = freshTrack.id,
+            savedProjects = ArrangerProjectRepository.listProjects(appContext),
+            autoSaveDraftSummary = null
+        )
+        lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(freshArranger)
+        lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(freshArranger)
+        lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+        hasPendingArrangerAutoSaveFlush = false
         _uiState.update {
             it.copy(
                 tracks = emptyList(),
@@ -1774,10 +1831,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 pitchSemitones = 0,
                 pitchCents = 0,
                 volumeGainDb = 0f,
-                arranger = ArrangerUiState(
-                    tracks = listOf(freshTrack),
-                    selectedTrackId = freshTrack.id
-                )
+                arranger = freshArranger
             )
         }
         syncArrangerPlayerSchedule()
@@ -1874,6 +1928,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.workspaceMode == mode) return
         if (_uiState.value.workspaceMode == AppWorkspaceMode.MELODY_STUDIO) {
             flushMelodyAutoSaveNow()
+        }
+        if (_uiState.value.workspaceMode == AppWorkspaceMode.MULTI_TRACK_ARRANGER) {
+            flushArrangerAutoSaveNow()
         }
         when (mode) {
             AppWorkspaceMode.SINGLE_TRACK -> {
@@ -2164,6 +2221,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         syncArrangerPlayerSchedule()
+        flushArrangerAutoSaveNow()
     }
 
     private suspend fun appendImportedTrackToArrangerDirect(
@@ -2174,10 +2232,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val backingWav: File = if (newTrack.audioFile.extension.equals("wav", ignoreCase = true)) {
             newTrack.audioFile
         } else {
-            val cachedWav = File(
-                SessionWorkspaceManager.tempDir(appContext),
-                "arranger_pcm_${newTrack.id}.wav"
-            )
+            val cachedWav = SessionWorkspaceManager.arrangerBackingWavFile(appContext, newTrack.id)
             if (decodedTempWav.exists()) {
                 if (!decodedTempWav.renameTo(cachedWav)) {
                     runCatching { decodedTempWav.copyTo(cachedWav, overwrite = true) }
@@ -2238,10 +2293,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (track.audioFile.extension.equals("wav", ignoreCase = true)) {
             return track.audioFile
         }
-        val cachedWav = File(
-            SessionWorkspaceManager.tempDir(appContext),
-            "arranger_pcm_${track.id}.wav"
-        )
+        val cachedWav = SessionWorkspaceManager.arrangerBackingWavFile(appContext, track.id)
         if (cachedWav.exists() && cachedWav.length() > 44L) {
             return cachedWav
         }
@@ -2279,7 +2331,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             val needsDecode = !sourceTrack.audioFile.extension.equals("wav", ignoreCase = true) &&
-                !File(SessionWorkspaceManager.tempDir(appContext), "arranger_pcm_${sourceTrack.id}.wav").exists()
+                !SessionWorkspaceManager.arrangerBackingWavFile(appContext, sourceTrack.id).let {
+                    it.exists() && it.length() > 44L
+                }
 
             try {
                 if (needsDecode) {
@@ -2399,17 +2453,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val (track, clip) = targetPair
         val cutOffsetMs = ph - clip.timelineStartMs
         val splitSourceMs = clip.sourceInMs + cutOffsetMs
+        val leftDurMs = (splitSourceMs - clip.sourceInMs).coerceAtLeast(MIN_CLIP_DURATION_MS)
+        val rightDurMs = (clip.sourceOutMs - splitSourceMs).coerceAtLeast(MIN_CLIP_DURATION_MS)
 
         val leftClip = clip.copy(
             id = UUID.randomUUID().toString(),
             sourceOutMs = splitSourceMs,
+            fadeInMs = clip.fadeInMs.coerceIn(0L, leftDurMs),
             fadeOutMs = 0L
         )
         val rightClip = clip.copy(
             id = UUID.randomUUID().toString(),
             timelineStartMs = ph,
             sourceInMs = splitSourceMs,
-            fadeInMs = 0L
+            fadeInMs = 0L,
+            fadeOutMs = clip.fadeOutMs.coerceIn(0L, rightDurMs)
         )
 
         pushArrangerUndoSnapshot()
@@ -2604,10 +2662,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val c = t.clips[idx]
                     val safeIn = newSourceInMs.coerceIn(0L, (c.sourceDurationMs - MIN_CLIP_DURATION_MS).coerceAtLeast(0L))
                     val safeOut = newSourceOutMs.coerceIn(safeIn + MIN_CLIP_DURATION_MS, c.sourceDurationMs)
+                    val newDurMs = (safeOut - safeIn).coerceAtLeast(MIN_CLIP_DURATION_MS)
+                    val (normIn, normOut) = normalizeClipFades(c.fadeInMs, c.fadeOutMs, newDurMs)
                     val trimmed = c.copy(
                         timelineStartMs = newTimelineStartMs.coerceAtLeast(0L),
                         sourceInMs = safeIn,
-                        sourceOutMs = safeOut
+                        sourceOutMs = safeOut,
+                        fadeInMs = normIn,
+                        fadeOutMs = normOut
                     )
                     t.copy(
                         clips = t.clips.map { if (it.id == clipId) trimmed else it }.sortedBy { it.timelineStartMs }
@@ -2646,9 +2708,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setSelectedClipGainDb(gainDb: Float) {
-        val cid = _uiState.value.arranger.selectedClipId ?: return
+    fun setSelectedClipGainDb(gainDb: Float, recordUndo: Boolean = false) {
+        val currentClip = _uiState.value.arranger.selectedClipWithTrack?.second ?: return
         val rounded = ((gainDb.coerceIn(-18f, 12f) * 2f).roundToInt()) / 2f
+        if (abs(currentClip.gainDb - rounded) < 0.01f) return
+        if (recordUndo) {
+            pushArrangerUndoSnapshot()
+        }
+        val cid = currentClip.id
         _uiState.update { st ->
             st.copy(
                 arranger = st.arranger.copy(
@@ -2665,9 +2732,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         syncArrangerPlayerSchedule()
     }
 
-    fun setSelectedClipFades(fadeInMs: Long, fadeOutMs: Long) {
-        val cid = _uiState.value.arranger.selectedClipId ?: return
-        pushArrangerUndoSnapshot()
+    fun setSelectedClipFades(fadeInMs: Long, fadeOutMs: Long, recordUndo: Boolean = true) {
+        val currentClip = _uiState.value.arranger.selectedClipWithTrack?.second ?: return
+        val (normIn, normOut) = normalizeClipFades(fadeInMs, fadeOutMs, currentClip.durationMs)
+        if (normIn == currentClip.fadeInMs && normOut == currentClip.fadeOutMs) return
+        if (recordUndo) {
+            pushArrangerUndoSnapshot()
+        }
+        val cid = currentClip.id
         _uiState.update { st ->
             st.copy(
                 arranger = st.arranger.copy(
@@ -2675,10 +2747,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         t.copy(
                             clips = t.clips.map { c ->
                                 if (c.id == cid) {
-                                    val half = c.durationMs / 2
+                                    val (clampedIn, clampedOut) = normalizeClipFades(
+                                        fadeInMs = fadeInMs,
+                                        fadeOutMs = fadeOutMs,
+                                        durationMs = c.durationMs
+                                    )
                                     c.copy(
-                                        fadeInMs = fadeInMs.coerceIn(0L, half),
-                                        fadeOutMs = fadeOutMs.coerceIn(0L, half)
+                                        fadeInMs = clampedIn,
+                                        fadeOutMs = clampedOut
                                     )
                                 } else c
                             }
@@ -2761,10 +2837,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val metrics = NativeAudioEngine.analyzeWav(outWav) ?: error("合成音频分析失败")
-                val bpmInt = metrics.detectedBpm.roundToInt()
                 val idxStr = String.format(Locale.US, "%02d", mashupExportCounter++)
+                val customTitlePart = arr.projectTitle.trim()
+                    .takeIf { it.isNotBlank() && it != DEFAULT_ARRANGER_PROJECT_TITLE }
+                val mixDisplayName = if (customTitlePart != null) {
+                    AudioCodecHelper.sanitizeFileName("${customTitlePart}_混剪_$idxStr")
+                } else {
+                    "多轨混剪_$idxStr"
+                }
                 val mashupTrack = SessionTrack(
-                    displayName = "多轨混剪_$idxStr",
+                    displayName = mixDisplayName,
                     badge = "多轨混剪 · ${activeTrackCount}轨${clipCount}段",
                     detailNote = "${activeTrackCount}条音轨合成 · ${formatMetricsSummary(metrics)}",
                     audioFile = outWav,
@@ -6282,9 +6364,570 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private data class ArrangerReconcileResult(
+        val tracks: List<ArrangerTrack>,
+        val tracksNeedingRehydrate: List<SessionTrack>,
+        val missingClipCount: Int
+    )
+
+    private fun reconcileArrangerTracksWithWorkspace(
+        rawTracks: List<ArrangerTrack>,
+        workspaceTracks: List<SessionTrack>
+    ): ArrangerReconcileResult {
+        val tracksById = workspaceTracks.associateBy { it.id }
+        val tracksNeedingRehydrate = linkedMapOf<String, SessionTrack>()
+        var missingClips = 0
+
+        val reconciledTracks = rawTracks.map { track ->
+            val liveClips = track.clips.mapNotNull { clip ->
+                if (clip.wavFile.exists() && clip.wavFile.length() > 44L) {
+                    clip
+                } else {
+                    val srcTrack = tracksById[clip.sourceTrackId]
+                    if (srcTrack == null || !srcTrack.audioFile.exists() || srcTrack.audioFile.length() <= 0L) {
+                        missingClips++
+                        return@mapNotNull null
+                    }
+                    if (srcTrack.audioFile.extension.equals("wav", ignoreCase = true)) {
+                        clip.copy(wavFile = srcTrack.audioFile)
+                    } else {
+                        val durableCache = SessionWorkspaceManager.arrangerBackingWavFile(appContext, srcTrack.id)
+                        if (durableCache.exists() && durableCache.length() > 44L) {
+                            clip.copy(wavFile = durableCache)
+                        } else {
+                            tracksNeedingRehydrate[srcTrack.id] = srcTrack
+                            clip.copy(wavFile = durableCache)
+                        }
+                    }
+                }
+            }.sortedBy { it.timelineStartMs }
+            track.copy(clips = liveClips)
+        }
+
+        val safeTracks = reconciledTracks.ifEmpty {
+            listOf(ArrangerTrack(name = "音轨 1", colorIndex = 0))
+        }
+        return ArrangerReconcileResult(
+            tracks = safeTracks,
+            tracksNeedingRehydrate = tracksNeedingRehydrate.values.toList(),
+            missingClipCount = missingClips
+        )
+    }
+
+    private fun restoreArrangerAutoSave(restoredTracks: List<SessionTrack>) {
+        runCatching {
+            val autoDraft = ArrangerProjectRepository.readAutoSaveProject(appContext)
+            if (autoDraft != null &&
+                (ArrangerProjectRepository.hasMeaningfulState(autoDraft.state) || autoDraft.projectId != null)
+            ) {
+                val reconciled = reconcileArrangerTracksWithWorkspace(autoDraft.state.tracks, restoredTracks)
+                val validSelectedTrackId = reconciled.tracks.firstOrNull { it.id == autoDraft.state.selectedTrackId }?.id
+                    ?: reconciled.tracks.first().id
+                val validSelectedClipId = autoDraft.state.selectedClipId?.takeIf { cid ->
+                    reconciled.tracks.any { t -> t.clips.any { it.id == cid } }
+                }
+
+                // Promote any pre-upgrade single auto-save draft into a durable multi-project entry
+                val restoredWithId = autoDraft.state.copy(
+                    projectTitle = ArrangerProjectRepository.sanitizeDisplayTitle(autoDraft.state.projectTitle),
+                    currentProjectId = autoDraft.projectId ?: UUID.randomUUID().toString(),
+                    tracks = reconciled.tracks,
+                    selectedTrackId = validSelectedTrackId,
+                    selectedClipId = validSelectedClipId,
+                    isPlaying = false,
+                    canUndo = false,
+                    canRedo = false
+                )
+                val persisted = ArrangerProjectRepository.autoPersistActiveSession(appContext, restoredWithId)
+                val finalArranger = restoredWithId.copy(
+                    currentProjectId = persisted.projectId,
+                    lastAutoSavedAtMs = autoDraft.savedAtMs.takeIf { it > 0L } ?: persisted.savedAtMs,
+                    savedProjects = persisted.savedProjects,
+                    autoSaveDraftSummary = persisted.autoDraftSummary
+                )
+
+                lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(finalArranger)
+                lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(finalArranger)
+                lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+                hasPendingArrangerAutoSaveFlush = false
+
+                _uiState.update { st -> st.copy(arranger = finalArranger) }
+                syncArrangerPlayerSchedule()
+                arrangerPlayer.seekToMs(finalArranger.playheadMs)
+
+                if (reconciled.tracksNeedingRehydrate.isNotEmpty()) {
+                    rehydrateMissingArrangerBackingWavs(reconciled.tracksNeedingRehydrate)
+                }
+            } else {
+                val savedProjects = ArrangerProjectRepository.listProjects(appContext)
+                val autoSummary = ArrangerProjectRepository.readAutoSaveSummary(appContext)
+                _uiState.update { st ->
+                    val nextArr = st.arranger.copy(
+                        savedProjects = savedProjects,
+                        autoSaveDraftSummary = autoSummary
+                    )
+                    lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(nextArr)
+                    lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(nextArr)
+                    lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+                    hasPendingArrangerAutoSaveFlush = false
+                    st.copy(arranger = nextArr)
+                }
+            }
+        }
+    }
+
+    fun setArrangerProjectTitle(title: String) {
+        val cleaned = title.replace('\n', ' ').take(64)
+        _uiState.update { st ->
+            st.copy(arranger = st.arranger.copy(projectTitle = cleaned))
+        }
+    }
+
+    private fun applyLoadedArrangerState(
+        loaded: ArrangerProjectRepository.LoadedArrangerProject,
+        explicitProjectId: String?
+    ): Int {
+        arrangerPlayer.pause()
+        arrangerAutoSaveDebounceJob?.cancel()
+        flushArrangerAutoSaveImmediate()
+        arrangerUndoStack.clear()
+        arrangerRedoStack.clear()
+
+        val reconciled = reconcileArrangerTracksWithWorkspace(loaded.state.tracks, _uiState.value.tracks)
+        val validSelectedTrackId = reconciled.tracks.firstOrNull { it.id == loaded.state.selectedTrackId }?.id
+            ?: reconciled.tracks.first().id
+        val validSelectedClipId = loaded.state.selectedClipId?.takeIf { cid ->
+            reconciled.tracks.any { t -> t.clips.any { it.id == cid } }
+        }
+        val baseState = loaded.state.copy(
+            projectTitle = ArrangerProjectRepository.sanitizeDisplayTitle(loaded.state.projectTitle),
+            tracks = reconciled.tracks,
+            selectedTrackId = validSelectedTrackId,
+            selectedClipId = validSelectedClipId,
+            isPlaying = false,
+            canUndo = false,
+            canRedo = false
+        )
+        val resolvedId = explicitProjectId
+            ?: loaded.projectId
+            ?: if (ArrangerProjectRepository.hasMeaningfulState(baseState)) UUID.randomUUID().toString() else null
+
+        val stateToApply = baseState.copy(currentProjectId = resolvedId)
+        val outcome = ArrangerProjectRepository.autoPersistActiveSession(appContext, stateToApply)
+        val finalState = stateToApply.copy(
+            currentProjectId = outcome.projectId,
+            lastAutoSavedAtMs = outcome.savedAtMs.takeIf { it > 0L } ?: loaded.savedAtMs,
+            savedProjects = outcome.savedProjects,
+            autoSaveDraftSummary = outcome.autoDraftSummary
+        )
+
+        lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(finalState)
+        lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(finalState)
+        lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+        hasPendingArrangerAutoSaveFlush = false
+
+        _uiState.update { st -> st.copy(arranger = finalState) }
+        arrangerPlayer.clearReaderCache()
+        syncArrangerPlayerSchedule()
+        arrangerPlayer.seekToMs(finalState.playheadMs)
+
+        if (reconciled.tracksNeedingRehydrate.isNotEmpty()) {
+            rehydrateMissingArrangerBackingWavs(reconciled.tracksNeedingRehydrate)
+        }
+        return reconciled.missingClipCount
+    }
+
+    fun createNewBlankArrangerProject() {
+        arrangerPlayer.pause()
+        arrangerAutoSaveDebounceJob?.cancel()
+        flushArrangerAutoSaveImmediate()
+        arrangerUndoStack.clear()
+        arrangerRedoStack.clear()
+
+        val curZoom = _uiState.value.arranger.zoomDpPerSec
+        val freshTrack = ArrangerTrack(name = "音轨 1", colorIndex = 0)
+        val blank = ArrangerUiState(
+            projectTitle = DEFAULT_ARRANGER_PROJECT_TITLE,
+            currentProjectId = null,
+            lastAutoSavedAtMs = 0L,
+            tracks = listOf(freshTrack),
+            selectedTrackId = freshTrack.id,
+            selectedClipId = null,
+            isPlaying = false,
+            playheadMs = 0L,
+            zoomDpPerSec = curZoom,
+            canUndo = false,
+            canRedo = false
+        )
+        val outcome = ArrangerProjectRepository.autoPersistActiveSession(appContext, blank)
+        val finalState = blank.copy(
+            savedProjects = outcome.savedProjects,
+            autoSaveDraftSummary = outcome.autoDraftSummary
+        )
+        lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(finalState)
+        lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(finalState)
+        lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+        hasPendingArrangerAutoSaveFlush = false
+
+        _uiState.update { st -> st.copy(arranger = finalState) }
+        arrangerPlayer.clearReaderCache()
+        syncArrangerPlayerSchedule()
+        arrangerPlayer.seekToMs(0L)
+        sendMessage("已新建空白多轨工程（上一份工程已自动保存至本地列表）")
+    }
+
+    fun saveCurrentArrangerProject(
+        overwriteCurrent: Boolean,
+        customTitle: String? = null
+    ) {
+        val cur = _uiState.value.arranger
+        val cleanTitle = ArrangerProjectRepository.sanitizeDisplayTitle(customTitle ?: cur.projectTitle)
+        val targetId = if (overwriteCurrent) cur.currentProjectId else null
+        viewModelScope.launch {
+            arrangerAutoSaveDebounceJob?.cancel()
+            if (!overwriteCurrent &&
+                (cur.currentProjectId != null || ArrangerProjectRepository.hasMeaningfulState(cur))
+            ) {
+                withContext(Dispatchers.IO) { flushArrangerAutoSaveImmediate() }
+            }
+            val savedSummary = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.saveProject(
+                    context = appContext,
+                    state = cur.copy(projectTitle = cleanTitle),
+                    existingProjectId = targetId,
+                    customTitle = cleanTitle
+                )
+            }
+            if (savedSummary == null) {
+                sendMessage("保存多轨工程失败")
+                return@launch
+            }
+            val nowMs = System.currentTimeMillis()
+            val updatedArr = _uiState.value.arranger.copy(
+                projectTitle = cleanTitle,
+                currentProjectId = savedSummary.id,
+                lastAutoSavedAtMs = nowMs
+            )
+            val outcome = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.autoPersistActiveSession(appContext, updatedArr)
+            }
+            val finalArr = updatedArr.copy(
+                currentProjectId = outcome.projectId ?: savedSummary.id,
+                lastAutoSavedAtMs = outcome.savedAtMs.takeIf { it > 0L } ?: nowMs,
+                savedProjects = outcome.savedProjects,
+                autoSaveDraftSummary = outcome.autoDraftSummary
+            )
+            lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(finalArr)
+            lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(finalArr)
+            lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+            hasPendingArrangerAutoSaveFlush = false
+            _uiState.update { st -> st.copy(arranger = finalArr) }
+            sendMessage(
+                if (overwriteCurrent) "已立即同步保存「$cleanTitle」"
+                else "已另存为新工程副本「$cleanTitle」"
+            )
+        }
+    }
+
+    fun loadArrangerProject(projectId: String) {
+        viewModelScope.launch {
+            arrangerAutoSaveDebounceJob?.cancel()
+            withContext(Dispatchers.IO) { flushArrangerAutoSaveImmediate() }
+            val loaded = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.loadProject(appContext, projectId)
+            }
+            if (loaded == null) {
+                sendMessage("读取多轨工程失败：文件不存在或已损坏")
+                return@launch
+            }
+            val missingCount = withContext(Dispatchers.IO) {
+                applyLoadedArrangerState(loaded = loaded, explicitProjectId = projectId)
+            }
+            if (missingCount > 0) {
+                sendMessage("已读取「${loaded.state.projectTitle}」（$missingCount 段原始音频已被清理，已自动跳过）")
+            } else {
+                sendMessage("已读取多轨工程「${loaded.state.projectTitle}」")
+            }
+        }
+    }
+
+    fun restoreArrangerAutoSaveDraft() {
+        viewModelScope.launch {
+            val draft = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.readAutoSaveProject(appContext)
+            }
+            if (draft == null) {
+                sendMessage("暂无可恢复的自动保存草稿")
+                return@launch
+            }
+            val missingCount = withContext(Dispatchers.IO) {
+                applyLoadedArrangerState(loaded = draft, explicitProjectId = draft.projectId)
+            }
+            if (missingCount > 0) {
+                sendMessage("已恢复「${draft.state.projectTitle}」（$missingCount 段原始音频已被清理，已自动跳过）")
+            } else {
+                sendMessage("已恢复多轨工程「${draft.state.projectTitle}」")
+            }
+        }
+    }
+
+    fun renameArrangerProject(projectId: String, newTitle: String) {
+        val clean = ArrangerProjectRepository.sanitizeDisplayTitle(newTitle)
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.renameProject(appContext, projectId, clean)
+            }
+            if (!ok) {
+                sendMessage("重命名多轨工程失败")
+                return@launch
+            }
+            val projects = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.listProjects(appContext)
+            }
+            val isCurrent = _uiState.value.arranger.currentProjectId == projectId
+            _uiState.update { st ->
+                val cur = st.arranger
+                val nextArr = cur.copy(
+                    projectTitle = if (cur.currentProjectId == projectId) clean else cur.projectTitle,
+                    savedProjects = projects
+                )
+                if (cur.currentProjectId == projectId) {
+                    lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(nextArr)
+                    lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(nextArr)
+                    lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+                    hasPendingArrangerAutoSaveFlush = false
+                }
+                st.copy(arranger = nextArr)
+            }
+            if (isCurrent) {
+                withContext(Dispatchers.IO) {
+                    val outcome = ArrangerProjectRepository.autoPersistActiveSession(
+                        appContext,
+                        _uiState.value.arranger
+                    )
+                    _uiState.update { st ->
+                        st.copy(
+                            arranger = st.arranger.copy(
+                                lastAutoSavedAtMs = outcome.savedAtMs.takeIf { it > 0L } ?: st.arranger.lastAutoSavedAtMs,
+                                savedProjects = outcome.savedProjects,
+                                autoSaveDraftSummary = outcome.autoDraftSummary
+                            )
+                        )
+                    }
+                }
+            }
+            sendMessage("已重命名为「$clean」")
+        }
+    }
+
+    fun deleteArrangerProject(projectId: String) {
+        viewModelScope.launch {
+            val wasCurrent = _uiState.value.arranger.currentProjectId == projectId
+            if (wasCurrent) {
+                arrangerPlayer.pause()
+                arrangerAutoSaveDebounceJob?.cancel()
+                hasPendingArrangerAutoSaveFlush = false
+                arrangerUndoStack.clear()
+                arrangerRedoStack.clear()
+            }
+            val ok = withContext(Dispatchers.IO) {
+                ArrangerProjectRepository.deleteProject(appContext, projectId)
+            }
+            if (!ok) return@launch
+            if (wasCurrent) {
+                val curZoom = _uiState.value.arranger.zoomDpPerSec
+                val freshTrack = ArrangerTrack(name = "音轨 1", colorIndex = 0)
+                val blank = ArrangerUiState(
+                    projectTitle = DEFAULT_ARRANGER_PROJECT_TITLE,
+                    currentProjectId = null,
+                    lastAutoSavedAtMs = 0L,
+                    tracks = listOf(freshTrack),
+                    selectedTrackId = freshTrack.id,
+                    selectedClipId = null,
+                    isPlaying = false,
+                    playheadMs = 0L,
+                    zoomDpPerSec = curZoom,
+                    canUndo = false,
+                    canRedo = false
+                )
+                val outcome = withContext(Dispatchers.IO) {
+                    ArrangerProjectRepository.autoPersistActiveSession(appContext, blank)
+                }
+                val resetState = blank.copy(
+                    savedProjects = outcome.savedProjects,
+                    autoSaveDraftSummary = outcome.autoDraftSummary
+                )
+                lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(resetState)
+                lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(resetState)
+                lastObservedArrangerContentFp = lastPersistedArrangerContentFp
+                hasPendingArrangerAutoSaveFlush = false
+                _uiState.update { st -> st.copy(arranger = resetState) }
+                arrangerPlayer.clearReaderCache()
+                syncArrangerPlayerSchedule()
+                arrangerPlayer.seekToMs(0L)
+            } else {
+                val projects = withContext(Dispatchers.IO) {
+                    ArrangerProjectRepository.listProjects(appContext)
+                }
+                val autoSummary = withContext(Dispatchers.IO) {
+                    ArrangerProjectRepository.readAutoSaveSummary(appContext)
+                }
+                _uiState.update { st ->
+                    st.copy(
+                        arranger = st.arranger.copy(
+                            savedProjects = projects,
+                            autoSaveDraftSummary = autoSummary
+                        )
+                    )
+                }
+            }
+            sendMessage("已删除已存多轨工程")
+        }
+    }
+
+    private fun rehydrateMissingArrangerBackingWavs(sourceTracks: List<SessionTrack>) {
+        if (sourceTracks.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var anyRestored = false
+            for (src in sourceTracks) {
+                if (!src.audioFile.exists()) continue
+                val targetWav = SessionWorkspaceManager.arrangerBackingWavFile(appContext, src.id)
+                val ok = if (targetWav.exists() && targetWav.length() > 44L) {
+                    true
+                } else {
+                    AudioCodecHelper.decodeUriToWav(
+                        context = appContext,
+                        uri = Uri.fromFile(src.audioFile),
+                        tempDir = SessionWorkspaceManager.tempDir(appContext),
+                        targetWav = targetWav,
+                        onProgress = {}
+                    )
+                }
+                if (ok && targetWav.exists() && targetWav.length() > 44L) {
+                    val freshPeaks = highResPeaksCache[src.id]
+                        ?: NativeAudioEngine.extractFastWavPeaks(targetWav, 480)?.also {
+                            highResPeaksCache[src.id] = it
+                        }
+                    _uiState.update { st ->
+                        st.copy(
+                            arranger = st.arranger.copy(
+                                tracks = st.arranger.tracks.map { t ->
+                                    t.copy(
+                                        clips = t.clips.map { c ->
+                                            if (c.sourceTrackId == src.id) {
+                                                c.copy(
+                                                    wavFile = targetWav,
+                                                    fullWaveformPeaks = if (c.fullWaveformPeaks.isEmpty() && freshPeaks != null) {
+                                                        freshPeaks
+                                                    } else {
+                                                        c.fullWaveformPeaks
+                                                    }
+                                                )
+                                            } else c
+                                        }
+                                    )
+                                }
+                            )
+                        )
+                    }
+                    anyRestored = true
+                }
+            }
+            if (anyRestored) {
+                syncArrangerPlayerSchedule()
+                refreshStorageInfo()
+            }
+        }
+    }
+
+    private fun onArrangerStateObservedForAutoSave(arranger: ArrangerUiState) {
+        // Automatically assign a permanent project ID the moment a blank canvas receives meaningful content
+        if (arranger.currentProjectId == null && ArrangerProjectRepository.hasMeaningfulState(arranger)) {
+            val assignedId = UUID.randomUUID().toString()
+            _uiState.update { st ->
+                if (st.arranger.currentProjectId != null) st
+                else st.copy(arranger = st.arranger.copy(currentProjectId = assignedId))
+            }
+            return
+        }
+
+        val contentFp = ArrangerProjectRepository.computeContentFingerprint(arranger)
+        if (contentFp == lastObservedArrangerContentFp) return
+        lastObservedArrangerContentFp = contentFp
+        hasPendingArrangerAutoSaveFlush = (contentFp != lastPersistedArrangerContentFp)
+
+        arrangerAutoSaveDebounceJob?.cancel()
+        arrangerAutoSaveDebounceJob = viewModelScope.launch {
+            delay(200L)
+            autoSaveExecutor.execute {
+                persistLatestArrangerSnapshotSync(forceSessionCheck = false)
+            }
+        }
+    }
+
+    private fun persistLatestArrangerSnapshotSync(forceSessionCheck: Boolean) {
+        runCatching {
+            val snapshot = _uiState.value.arranger
+            val contentFp = ArrangerProjectRepository.computeContentFingerprint(snapshot)
+            val sessionFp = ArrangerProjectRepository.computeSessionFingerprint(snapshot)
+            val changed = if (forceSessionCheck) {
+                hasPendingArrangerAutoSaveFlush ||
+                    contentFp != lastPersistedArrangerContentFp ||
+                    sessionFp != lastPersistedArrangerSessionFp
+            } else {
+                hasPendingArrangerAutoSaveFlush || contentFp != lastPersistedArrangerContentFp
+            }
+            if (!changed) return
+
+            val outcome = ArrangerProjectRepository.autoPersistActiveSession(appContext, snapshot)
+            val persistedState = snapshot.copy(currentProjectId = outcome.projectId)
+            lastPersistedArrangerContentFp = ArrangerProjectRepository.computeContentFingerprint(persistedState)
+            lastPersistedArrangerSessionFp = ArrangerProjectRepository.computeSessionFingerprint(persistedState)
+            hasPendingArrangerAutoSaveFlush = false
+
+            _uiState.update { st ->
+                val cur = st.arranger
+                if (cur.currentProjectId != snapshot.currentProjectId &&
+                    cur.currentProjectId != null &&
+                    outcome.projectId != cur.currentProjectId
+                ) {
+                    // User switched projects concurrently; refresh lists only
+                    st.copy(
+                        arranger = cur.copy(
+                            savedProjects = outcome.savedProjects,
+                            autoSaveDraftSummary = outcome.autoDraftSummary
+                        )
+                    )
+                } else {
+                    st.copy(
+                        arranger = cur.copy(
+                            currentProjectId = outcome.projectId,
+                            lastAutoSavedAtMs = if (outcome.savedAtMs > 0L) outcome.savedAtMs else cur.lastAutoSavedAtMs,
+                            savedProjects = outcome.savedProjects,
+                            autoSaveDraftSummary = outcome.autoDraftSummary
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun flushArrangerAutoSaveImmediate() {
+        arrangerAutoSaveDebounceJob?.cancel()
+        persistLatestArrangerSnapshotSync(forceSessionCheck = true)
+    }
+
+    fun flushArrangerAutoSaveNow() {
+        arrangerAutoSaveDebounceJob?.cancel()
+        autoSaveExecutor.execute {
+            persistLatestArrangerSnapshotSync(forceSessionCheck = true)
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         runCatching { flushMelodyAutoSaveImmediate() }
+        runCatching { flushArrangerAutoSaveImmediate() }
         runCatching { autoSaveExecutor.shutdown() }
         previewNoteJob?.cancel()
         updateCheckJob?.cancel()

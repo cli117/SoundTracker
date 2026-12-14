@@ -53,6 +53,7 @@ object SessionWorkspaceManager {
     private const val WORKSPACE_DIR = "workspace_tracks"
     private const val LEGACY_CACHE_WORKSPACE_DIR = "workspace_session"
     private const val WORKSPACE_TMP_DIR = "workspace_tmp"
+    private const val ARRANGER_PCM_CACHE_DIR = "arranger_pcm_cache"
     private const val WECHAT_STAGING_DIR = "wechat_share_staging"
     private const val APK_UPDATES_DIR = "apk_updates"
     private const val TRACKS_INDEX_FILE = "workspace_tracks_index.json"
@@ -64,6 +65,34 @@ object SessionWorkspaceManager {
 
     fun tempDir(context: Context): File =
         File(context.cacheDir, WORKSPACE_TMP_DIR).apply { mkdirs() }
+
+    /**
+     * Durable PCM cache directory for non-WAV tracks sliced inside the Multi-Track Arranger.
+     * Kept under `filesDir` (not `cacheDir/workspace_tmp`) so cold starts and app upgrades
+     * never wipe active multi-track arranger slices.
+     */
+    fun arrangerPcmDir(context: Context): File =
+        File(context.filesDir, ARRANGER_PCM_CACHE_DIR).apply { mkdirs() }
+
+    fun arrangerBackingWavFile(context: Context, trackId: String): File =
+        File(arrangerPcmDir(context), "arranger_pcm_$trackId.wav")
+
+    fun cleanupOrphanArrangerPcmCache(context: Context, activeTrackIds: Set<String>) {
+        runCatching {
+            val dir = File(context.filesDir, ARRANGER_PCM_CACHE_DIR)
+            if (!dir.exists()) return
+            dir.listFiles()?.forEach { f ->
+                if (!f.isFile) return@forEach
+                val name = f.name
+                if (name.startsWith("arranger_pcm_") && name.endsWith(".wav")) {
+                    val tid = name.removePrefix("arranger_pcm_").removeSuffix(".wav")
+                    if (tid !in activeTrackIds) {
+                        f.delete()
+                    }
+                }
+            }
+        }
+    }
 
     fun shareStagingRoot(context: Context): File =
         File(context.cacheDir, WECHAT_STAGING_DIR).apply { mkdirs() }
@@ -268,7 +297,7 @@ object SessionWorkspaceManager {
                 }
         }
 
-        // 3. Scan any leftover temporary decode files
+        // 3. Scan any leftover temporary decode files + durable arranger PCM cache
         val tmpRoot = File(context.cacheDir, WORKSPACE_TMP_DIR)
         if (tmpRoot.exists()) {
             tmpRoot.walkTopDown()
@@ -282,6 +311,29 @@ object SessionWorkspaceManager {
                             filePath = file.absolutePath,
                             displayName = file.name,
                             subtitle = "临时解码缓存",
+                            category = StoredResourceCategory.TEMP_CACHE,
+                            sizeBytes = len,
+                            lastModifiedMs = file.lastModified(),
+                            linkedTrackId = null
+                        )
+                    )
+                }
+        }
+        val arrangerPcmRoot = File(context.filesDir, ARRANGER_PCM_CACHE_DIR)
+        if (arrangerPcmRoot.exists()) {
+            arrangerPcmRoot.walkTopDown()
+                .filter { it.isFile && it.length() > 0L }
+                .forEach { file ->
+                    val len = file.length()
+                    workspaceBytes += len
+                    val tid = file.name.removePrefix("arranger_pcm_").removeSuffix(".wav")
+                    val linkedTrack = activeTracks.firstOrNull { it.id == tid }
+                    items.add(
+                        StoredResourceItem(
+                            id = file.absolutePath,
+                            filePath = file.absolutePath,
+                            displayName = linkedTrack?.let { "${it.displayName}（多轨波形缓存）" } ?: file.name,
+                            subtitle = "多轨自动保存解码缓存 · WAV",
                             category = StoredResourceCategory.TEMP_CACHE,
                             sizeBytes = len,
                             lastModifiedMs = file.lastModified(),
@@ -365,6 +417,10 @@ object SessionWorkspaceManager {
                 if (it.exists()) it.deleteRecursively()
             }
             File(context.cacheDir, WORKSPACE_TMP_DIR).let {
+                if (it.exists()) it.deleteRecursively()
+                it.mkdirs()
+            }
+            File(context.filesDir, ARRANGER_PCM_CACHE_DIR).let {
                 if (it.exists()) it.deleteRecursively()
                 it.mkdirs()
             }
