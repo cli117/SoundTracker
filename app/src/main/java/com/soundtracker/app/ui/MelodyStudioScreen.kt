@@ -71,6 +71,8 @@ import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -132,6 +134,7 @@ import android.view.HapticFeedbackConstants
 import com.soundtracker.app.melody.DynamicLevel
 import com.soundtracker.app.melody.DualKeyboardStaffRouting
 import com.soundtracker.app.melody.HairpinType
+import com.soundtracker.app.melody.JianpuKeyNotation
 import com.soundtracker.app.melody.KeySignature
 import com.soundtracker.app.melody.KeyboardDeckGeometry
 import com.soundtracker.app.melody.KeyboardLayoutPreferences
@@ -148,6 +151,7 @@ import com.soundtracker.app.melody.NoteDurationPreset
 import com.soundtracker.app.melody.PianoTouchGuardConfig
 import com.soundtracker.app.melody.ReverbPreset
 import com.soundtracker.app.melody.ScoreChordSymbol
+import com.soundtracker.app.melody.ScorePdfNotation
 import com.soundtracker.app.melody.ScoreTempoEvent
 import com.soundtracker.app.melody.ScoreViewMode
 import com.soundtracker.app.melody.SelectedScoreAnnotation
@@ -201,10 +205,10 @@ fun MelodyStudioScreen(
     onClearScore: () -> Unit,
     onLoadDemoMelody: () -> Unit,
     onExportMelodyToWorkspace: () -> Unit,
-    onShareStaffPdfWeChat: (String) -> Unit,
-    onShareStaffPdfSystem: (String) -> Unit,
-    onSaveStaffPdfDownloads: (String) -> Unit,
-    onSaveStaffPdfCustomFolder: (String) -> Unit,
+    onShareStaffPdfWeChat: (String, ScorePdfNotation) -> Unit,
+    onShareStaffPdfSystem: (String, ScorePdfNotation) -> Unit,
+    onSaveStaffPdfDownloads: (String, ScorePdfNotation) -> Unit,
+    onSaveStaffPdfCustomFolder: (String, ScorePdfNotation) -> Unit,
     onSelectPrimaryInstrument: (StudioInstrument) -> Unit,
     onSelectSecondaryInstrument: (StudioInstrument) -> Unit,
     onToggleDualKeyboard: () -> Unit,
@@ -1150,21 +1154,21 @@ fun MelodyStudioScreen(
         ExportStaffPdfDialog(
             melody = melody,
             onUpdateTitle = onScoreTitleChange,
-            onShareWeChat = { finalTitle ->
+            onShareWeChat = { finalTitle, notation ->
                 showExportPdfDialog = false
-                onShareStaffPdfWeChat(finalTitle)
+                onShareStaffPdfWeChat(finalTitle, notation)
             },
-            onShareSystem = { finalTitle ->
+            onShareSystem = { finalTitle, notation ->
                 showExportPdfDialog = false
-                onShareStaffPdfSystem(finalTitle)
+                onShareStaffPdfSystem(finalTitle, notation)
             },
-            onSaveLocalDownloads = { finalTitle ->
+            onSaveLocalDownloads = { finalTitle, notation ->
                 showExportPdfDialog = false
-                onSaveStaffPdfDownloads(finalTitle)
+                onSaveStaffPdfDownloads(finalTitle, notation)
             },
-            onSaveCustomFolder = { finalTitle ->
+            onSaveCustomFolder = { finalTitle, notation ->
                 showExportPdfDialog = false
-                onSaveStaffPdfCustomFolder(finalTitle)
+                onSaveStaffPdfCustomFolder(finalTitle, notation)
             },
             onDismiss = { showExportPdfDialog = false }
         )
@@ -1697,18 +1701,26 @@ private fun EditScoreTitleDialog(
 private fun ExportStaffPdfDialog(
     melody: MelodyStudioUiState,
     onUpdateTitle: (String) -> Unit,
-    onShareWeChat: (String) -> Unit,
-    onShareSystem: (String) -> Unit,
-    onSaveLocalDownloads: (String) -> Unit,
-    onSaveCustomFolder: (String) -> Unit,
+    onShareWeChat: (String, ScorePdfNotation) -> Unit,
+    onShareSystem: (String, ScorePdfNotation) -> Unit,
+    onSaveLocalDownloads: (String, ScorePdfNotation) -> Unit,
+    onSaveCustomFolder: (String, ScorePdfNotation) -> Unit,
     onDismiss: () -> Unit
 ) {
     var titleInput by remember(melody.scoreTitle) { mutableStateOf(melody.scoreTitle) }
+    var exportAsJianpu by remember { mutableStateOf(false) }
+    val notation = if (exportAsJianpu) ScorePdfNotation.JIANPU else ScorePdfNotation.STAFF
     val resolvedTitle = titleInput.trim().ifBlank { "未命名乐谱" }
-    val staffTypeLabel = when {
-        melody.grandStaffEnabled -> "双行钢琴大谱表 (Grand Staff)"
-        melody.singleStaffUsesBassClef -> "低音五线谱 (Bass Staff)"
-        else -> "高音五线谱 (Treble Staff)"
+    val fileSuffix = if (exportAsJianpu && !titleInput.trim().endsWith("简谱")) "_简谱.pdf" else ".pdf"
+    val jianpuKeyText = JianpuKeyNotation.compactKeyText(melody.initialKeySignature)
+    val staffTypeLabel = if (exportAsJianpu) {
+        if (melody.grandStaffEnabled) "双行钢琴简谱（高/低音）" else "单行简谱"
+    } else {
+        when {
+            melody.grandStaffEnabled -> "双行钢琴大谱表 (Grand Staff)"
+            melody.singleStaffUsesBassClef -> "低音五线谱 (Bass Staff)"
+            else -> "高音五线谱 (Treble Staff)"
+        }
     }
 
     AlertDialog(
@@ -1716,7 +1728,7 @@ private fun ExportStaffPdfDialog(
         containerColor = StudioSurface,
         title = {
             Text(
-                text = "导出五线谱为高清矢量 PDF",
+                text = if (exportAsJianpu) "导出简谱为高清矢量 PDF" else "导出五线谱为高清矢量 PDF",
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp,
                 color = TextPrimary
@@ -1738,9 +1750,50 @@ private fun ExportStaffPdfDialog(
                     },
                     singleLine = true,
                     label = { Text("PDF 乐谱标题 / 文件名") },
-                    suffix = { Text(".pdf", color = TextMuted) },
+                    suffix = { Text(fileSuffix, color = TextMuted) },
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                Surface(
+                    onClick = { exportAsJianpu = !exportAsJianpu },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (exportAsJianpu) CyanPrimary.copy(alpha = 0.08f) else StudioSurfaceElevated,
+                    border = BorderStroke(1.dp, if (exportAsJianpu) CyanPrimary else StudioBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = exportAsJianpu,
+                            onCheckedChange = { exportAsJianpu = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = CyanPrimary,
+                                uncheckedColor = TextMuted,
+                                checkmarkColor = OnAccentLight
+                            )
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "导出简谱乐谱（1 2 3 …）",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "默认关闭导出五线谱；勾选后按首调 $jianpuKeyText 导出矢量简谱 PDF",
+                                fontSize = 10.5.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     shape = RoundedCornerShape(9.dp),
@@ -1753,7 +1806,11 @@ private fun ExportStaffPdfDialog(
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Text(
-                            text = "排版规格：A4 竖版印刷级矢量五线谱（放大不模糊）",
+                            text = if (exportAsJianpu) {
+                                "排版规格：A4 竖版印刷级矢量简谱（放大不模糊）"
+                            } else {
+                                "排版规格：A4 竖版印刷级矢量五线谱（放大不模糊）"
+                            },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = TextPrimary
@@ -1764,7 +1821,10 @@ private fun ExportStaffPdfDialog(
                             ""
                         }
                         val keySummary = if (melody.hasMidKeyChanges) {
-                            "${melody.initialKeySignature.shortPillLabel} (含${melody.keySignatureEvents.size}处转调)"
+                            val baseKey = if (exportAsJianpu) jianpuKeyText else melody.initialKeySignature.shortPillLabel
+                            "$baseKey (含${melody.keySignatureEvents.size}处转调)"
+                        } else if (exportAsJianpu) {
+                            jianpuKeyText
                         } else {
                             melody.initialKeySignature.shortPillLabel
                         }
@@ -1783,7 +1843,7 @@ private fun ExportStaffPdfDialog(
 
                 // Primary Action 1: Direct WeChat Share
                 Button(
-                    onClick = { onShareWeChat(resolvedTitle) },
+                    onClick = { onShareWeChat(resolvedTitle, notation) },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = EmeraldLossless,
@@ -1804,7 +1864,7 @@ private fun ExportStaffPdfDialog(
 
                 // Primary Action 2: Save to Local Downloads
                 Button(
-                    onClick = { onSaveLocalDownloads(resolvedTitle) },
+                    onClick = { onSaveLocalDownloads(resolvedTitle, notation) },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CyanPrimary,
@@ -1829,7 +1889,7 @@ private fun ExportStaffPdfDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { onSaveCustomFolder(resolvedTitle) },
+                        onClick = { onSaveCustomFolder(resolvedTitle, notation) },
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -1847,7 +1907,7 @@ private fun ExportStaffPdfDialog(
                     }
 
                     OutlinedButton(
-                        onClick = { onShareSystem(resolvedTitle) },
+                        onClick = { onShareSystem(resolvedTitle, notation) },
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -3658,13 +3718,13 @@ private fun MelodyUnifiedTopBar(
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                     Text(
-                                        text = "导出高清五线谱 PDF（微信 / 本地）",
+                                        text = "导出高清乐谱 PDF（微信 / 本地）",
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = TextPrimary
                                     )
                                     Text(
-                                        text = "A4 印刷级纯矢量五线谱，放大不糊",
+                                        text = "A4 印刷级矢量五线谱，可选导出简谱",
                                         fontSize = 10.5.sp,
                                         color = TextMuted
                                     )

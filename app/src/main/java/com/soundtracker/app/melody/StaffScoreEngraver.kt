@@ -4488,13 +4488,13 @@ object StaffScoreEngraver {
     // System-Level Above-Staff Letter Chord Symbols (`Cmaj7`, `G/B`, `F#m7-5`)
     // ========================================================================
 
-    private data class ChordDisplayParts(
+    internal data class ChordDisplayParts(
         val root: String,
         val quality: String,
         val slashBass: String
     )
 
-    private fun splitChordDisplayParts(rawSymbol: String): ChordDisplayParts {
+    internal fun splitChordDisplayParts(rawSymbol: String): ChordDisplayParts {
         val clean = rawSymbol.trim()
             .replace("♯", "#")
             .replace("♭", "b")
@@ -4963,7 +4963,7 @@ object StaffScoreEngraver {
         }
     }
 
-    private fun drawAccentChevron(
+    internal fun drawAccentChevron(
         canvas: Canvas,
         cx: Float,
         refY: Float,
@@ -4991,7 +4991,7 @@ object StaffScoreEngraver {
         return centerY + dir * (halfH + lineSpacing * 0.18f)
     }
 
-    private fun drawMarcatoWedge(
+    internal fun drawMarcatoWedge(
         canvas: Canvas,
         cx: Float,
         refTopY: Float,
@@ -5017,7 +5017,7 @@ object StaffScoreEngraver {
         return apexTopY - lineSpacing * 0.18f
     }
 
-    private fun drawFermataGlyph(
+    internal fun drawFermataGlyph(
         canvas: Canvas,
         cx: Float,
         baseY: Float,
@@ -5050,7 +5050,7 @@ object StaffScoreEngraver {
         return baseY - archH - lineSpacing * 0.20f
     }
 
-    private fun drawMiniQuarterNoteInline(
+    internal fun drawMiniQuarterNoteInline(
         canvas: Canvas,
         leftX: Float,
         baselineY: Float,
@@ -5116,7 +5116,7 @@ object StaffScoreEngraver {
         canvas.drawText(numText, centerX, baselineY, textPaint)
     }
 
-    private fun drawTupletBracket(
+    internal fun drawTupletBracket(
         canvas: Canvas,
         x1: Float,
         x2: Float,
@@ -5409,7 +5409,7 @@ object StaffScoreEngraver {
         canvas.drawPath(path, paint)
     }
 
-    private fun drawSharpSign(
+    internal fun drawSharpSign(
         canvas: Canvas,
         cx: Float,
         cy: Float,
@@ -5434,7 +5434,7 @@ object StaffScoreEngraver {
         canvas.drawLine(cx - bw, cy + s * 0.44f, cx + bw, cy + s * 0.26f, hPaint)
     }
 
-    private fun drawFlatSign(
+    internal fun drawFlatSign(
         canvas: Canvas,
         cx: Float,
         cy: Float,
@@ -5579,7 +5579,7 @@ object StaffScoreEngraver {
         }
     }
 
-    private fun drawNaturalSign(
+    internal fun drawNaturalSign(
         canvas: Canvas,
         cx: Float,
         cy: Float,
@@ -5731,7 +5731,7 @@ object StaffScoreEngraver {
      * Classical engraved Piano Grand Staff curly brace (`{`) spanning [topY]..[bottomY]
      * immediately to the left of [barLineX].
      */
-    private fun drawPianoGrandBrace(
+    internal fun drawPianoGrandBrace(
         canvas: Canvas,
         barLineX: Float,
         topY: Float,

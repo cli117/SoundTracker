@@ -22,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundtracker.app.audio.AudioCodecHelper
+import com.soundtracker.app.melody.ScorePdfNotation
 import com.soundtracker.app.ui.MelodyStudioScreen
 import com.soundtracker.app.ui.MultiTrackArrangerScreen
 import com.soundtracker.app.ui.StudioScreen
@@ -57,7 +58,7 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
                 var pendingCustomSaveTrackId by remember { mutableStateOf<String?>(null) }
-                var pendingPdfCustomSaveTitle by remember { mutableStateOf<String?>(null) }
+                var pendingPdfCustomSaveSpec by remember { mutableStateOf<Pair<String, ScorePdfNotation>?>(null) }
                 var pendingMelodyProjectSaveSpec by remember { mutableStateOf<Pair<String?, String?>?>(null) }
                 var pendingInstallApkFile by remember { mutableStateOf<File?>(null) }
 
@@ -118,10 +119,10 @@ class MainActivity : ComponentActivity() {
                 val createPdfDocumentLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/pdf")
                 ) { targetUri: Uri? ->
-                    val pdfTitle = pendingPdfCustomSaveTitle
-                    pendingPdfCustomSaveTitle = null
-                    if (targetUri != null && pdfTitle != null) {
-                        viewModel.saveMelodyScorePdfToCustomUri(pdfTitle, targetUri)
+                    val spec = pendingPdfCustomSaveSpec
+                    pendingPdfCustomSaveSpec = null
+                    if (targetUri != null && spec != null) {
+                        viewModel.saveMelodyScorePdfToCustomUri(spec.first, targetUri, spec.second)
                     }
                 }
 
@@ -282,17 +283,20 @@ class MainActivity : ComponentActivity() {
                             onClearScore = viewModel::clearMelodyScore,
                             onLoadDemoMelody = viewModel::loadMelodyDemoShowcase,
                             onExportMelodyToWorkspace = viewModel::exportMelodyToWorkspace,
-                            onShareStaffPdfWeChat = { title ->
-                                viewModel.shareMelodyScorePdf(title, targetWeChatDirectly = true)
+                            onShareStaffPdfWeChat = { title, notation ->
+                                viewModel.shareMelodyScorePdf(title, targetWeChatDirectly = true, notation = notation)
                             },
-                            onShareStaffPdfSystem = { title ->
-                                viewModel.shareMelodyScorePdf(title, targetWeChatDirectly = false)
+                            onShareStaffPdfSystem = { title, notation ->
+                                viewModel.shareMelodyScorePdf(title, targetWeChatDirectly = false, notation = notation)
                             },
-                            onSaveStaffPdfDownloads = viewModel::saveMelodyScorePdfToDownloads,
-                            onSaveStaffPdfCustomFolder = { title ->
+                            onSaveStaffPdfDownloads = { title, notation ->
+                                viewModel.saveMelodyScorePdfToDownloads(title, notation = notation)
+                            },
+                            onSaveStaffPdfCustomFolder = { title, notation ->
                                 val clean = title.trim().ifBlank { "未命名乐谱" }
-                                pendingPdfCustomSaveTitle = clean
-                                val suggested = "${AudioCodecHelper.sanitizeFileName(clean)}.pdf"
+                                pendingPdfCustomSaveSpec = clean to notation
+                                val fileBase = notation.resolveExportFileBaseName(clean)
+                                val suggested = "${AudioCodecHelper.sanitizeFileName(fileBase)}.pdf"
                                 createPdfDocumentLauncher.launch(suggested)
                             },
                             onSelectPrimaryInstrument = viewModel::selectPrimaryMelodyInstrument,

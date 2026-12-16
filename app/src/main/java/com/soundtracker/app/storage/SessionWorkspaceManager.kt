@@ -705,11 +705,12 @@ object SessionWorkspaceManager {
         context: Context,
         sourcePdfFile: File,
         customTitle: String,
-        targetWeChatDirectly: Boolean
+        targetWeChatDirectly: Boolean,
+        notationLabel: String = "五线谱"
     ): Result<Intent> = withContext(Dispatchers.IO) {
         runCatching {
             check(sourcePdfFile.exists() && sourcePdfFile.length() > 0L) {
-                "五线谱 PDF 生成失败"
+                "$notationLabel PDF 生成失败"
             }
             val safeName = AudioCodecHelper.sanitizeFileName(customTitle.ifBlank { "未命名乐谱" })
             val fileName = "$safeName.pdf"
@@ -754,7 +755,7 @@ object SessionWorkspaceManager {
                     }
                 }
             } else {
-                Intent.createChooser(baseIntent, "分享五线谱「$fileName」").apply {
+                Intent.createChooser(baseIntent, "分享$notationLabel「$fileName」").apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
@@ -764,11 +765,12 @@ object SessionWorkspaceManager {
     suspend fun savePdfToPublicDownloads(
         context: Context,
         sourcePdfFile: File,
-        customTitle: String
+        customTitle: String,
+        notationLabel: String = "五线谱"
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             check(sourcePdfFile.exists() && sourcePdfFile.length() > 0L) {
-                "五线谱 PDF 文件为空"
+                "$notationLabel PDF 文件为空"
             }
             val safeName = AudioCodecHelper.sanitizeFileName(customTitle.ifBlank { "未命名乐谱" })
             val fileName = "$safeName.pdf"
@@ -812,11 +814,12 @@ object SessionWorkspaceManager {
     suspend fun savePdfToCustomUri(
         context: Context,
         sourcePdfFile: File,
-        targetUri: Uri
+        targetUri: Uri,
+        notationLabel: String = "五线谱"
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             check(sourcePdfFile.exists() && sourcePdfFile.length() > 0L) {
-                "五线谱 PDF 文件为空"
+                "$notationLabel PDF 文件为空"
             }
             context.contentResolver.openOutputStream(targetUri, "wt")?.buffered(128 * 1024)?.use { outs ->
                 sourcePdfFile.inputStream().buffered(128 * 1024).use { ins ->

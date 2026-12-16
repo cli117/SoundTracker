@@ -36,6 +36,7 @@ import com.soundtracker.app.melody.DEFAULT_REST_MIDI
 import com.soundtracker.app.melody.DualKeyboardStaffRouting
 import com.soundtracker.app.melody.DynamicLevel
 import com.soundtracker.app.melody.HairpinType
+import com.soundtracker.app.melody.JianpuScoreEngraver
 import com.soundtracker.app.melody.KeySignature
 import com.soundtracker.app.melody.KeyboardLayoutPreferences
 import com.soundtracker.app.melody.MAX_MELODY_BARS
@@ -62,6 +63,7 @@ import com.soundtracker.app.melody.ScoreDynamicMark
 import com.soundtracker.app.melody.ScoreExpressionCompiler
 import com.soundtracker.app.melody.ScoreHairpin
 import com.soundtracker.app.melody.ScoreKeySignatureEvent
+import com.soundtracker.app.melody.ScorePdfNotation
 import com.soundtracker.app.melody.ScoreTempoEvent
 import com.soundtracker.app.melody.ScoreTempoMap
 import com.soundtracker.app.melody.ScoreViewMode
@@ -6094,29 +6096,45 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // ========================================================================
-    // Export 5-Line Staff Sheet Music as Vector PDF (WeChat / System / Local)
+    // Export Staff / Jianpu Sheet Music as Vector PDF (WeChat / System / Local)
     // ========================================================================
 
-    fun shareMelodyScorePdf(customTitle: String, targetWeChatDirectly: Boolean) {
+    private fun renderMelodyScorePdf(
+        snapshotMel: MelodyStudioUiState,
+        outputPdfFile: File,
+        notation: ScorePdfNotation
+    ): Boolean = when (notation) {
+        ScorePdfNotation.STAFF -> StaffScoreEngraver.exportScoreToPdfFile(snapshotMel, outputPdfFile)
+        ScorePdfNotation.JIANPU -> JianpuScoreEngraver.exportScoreToPdfFile(snapshotMel, outputPdfFile)
+    }
+
+    fun shareMelodyScorePdf(
+        customTitle: String,
+        targetWeChatDirectly: Boolean,
+        notation: ScorePdfNotation = ScorePdfNotation.STAFF
+    ) {
         val cleanTitle = customTitle.trim().ifBlank { "未命名乐谱" }
+        val fileBaseName = notation.resolveExportFileBaseName(cleanTitle)
+        val label = notation.displayLabel
         setMelodyScoreTitle(cleanTitle)
         val snapshotMel = _uiState.value.melody.copy(scoreTitle = cleanTitle)
 
         viewModelScope.launch {
-            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "staff_${System.nanoTime()}.pdf")
+            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "score_${System.nanoTime()}.pdf")
             try {
                 val rendered = withContext(Dispatchers.IO) {
-                    StaffScoreEngraver.exportScoreToPdfFile(snapshotMel, tmpPdf)
+                    renderMelodyScorePdf(snapshotMel, tmpPdf, notation)
                 }
                 if (!rendered) {
-                    sendMessage("五线谱 PDF 生成失败")
+                    sendMessage("$label PDF 生成失败")
                     return@launch
                 }
                 val shareRes = SessionWorkspaceManager.preparePdfShareIntent(
                     context = appContext,
                     sourcePdfFile = tmpPdf,
-                    customTitle = cleanTitle,
-                    targetWeChatDirectly = targetWeChatDirectly
+                    customTitle = fileBaseName,
+                    targetWeChatDirectly = targetWeChatDirectly,
+                    notationLabel = label
                 )
                 refreshStorageInfo()
                 shareRes.fold(
@@ -6124,7 +6142,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         _events.trySend(StudioUiEvent.LaunchShareIntent(intent))
                     },
                     onFailure = { err ->
-                        sendMessage("分享五线谱 PDF 失败：${err.message ?: "未知错误"}")
+                        sendMessage("分享$label PDF 失败：${err.message ?: "未知错误"}")
                     }
                 )
             } finally {
@@ -6133,29 +6151,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveMelodyScorePdfToDownloads(customTitle: String) {
+    fun saveMelodyScorePdfToDownloads(
+        customTitle: String,
+        notation: ScorePdfNotation = ScorePdfNotation.STAFF
+    ) {
         val cleanTitle = customTitle.trim().ifBlank { "未命名乐谱" }
+        val fileBaseName = notation.resolveExportFileBaseName(cleanTitle)
+        val label = notation.displayLabel
         setMelodyScoreTitle(cleanTitle)
         val snapshotMel = _uiState.value.melody.copy(scoreTitle = cleanTitle)
 
         viewModelScope.launch {
-            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "staff_dl_${System.nanoTime()}.pdf")
+            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "score_dl_${System.nanoTime()}.pdf")
             try {
                 val rendered = withContext(Dispatchers.IO) {
-                    StaffScoreEngraver.exportScoreToPdfFile(snapshotMel, tmpPdf)
+                    renderMelodyScorePdf(snapshotMel, tmpPdf, notation)
                 }
                 if (!rendered) {
-                    sendMessage("五线谱 PDF 生成失败")
+                    sendMessage("$label PDF 生成失败")
                     return@launch
                 }
                 val res = SessionWorkspaceManager.savePdfToPublicDownloads(
                     context = appContext,
                     sourcePdfFile = tmpPdf,
-                    customTitle = cleanTitle
+                    customTitle = fileBaseName,
+                    notationLabel = label
                 )
                 res.fold(
                     onSuccess = { relPath ->
-                        sendMessage("五线谱 PDF 已存到本地：$relPath")
+                        sendMessage("$label PDF 已存到本地：$relPath")
                     },
                     onFailure = { err ->
                         sendMessage("保存 PDF 失败：${err.message ?: "未知错误"}")
@@ -6167,29 +6191,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveMelodyScorePdfToCustomUri(customTitle: String, targetUri: Uri) {
+    fun saveMelodyScorePdfToCustomUri(
+        customTitle: String,
+        targetUri: Uri,
+        notation: ScorePdfNotation = ScorePdfNotation.STAFF
+    ) {
         val cleanTitle = customTitle.trim().ifBlank { "未命名乐谱" }
+        val label = notation.displayLabel
         setMelodyScoreTitle(cleanTitle)
         val snapshotMel = _uiState.value.melody.copy(scoreTitle = cleanTitle)
 
         viewModelScope.launch {
-            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "staff_saf_${System.nanoTime()}.pdf")
+            val tmpPdf = File(SessionWorkspaceManager.tempDir(appContext), "score_saf_${System.nanoTime()}.pdf")
             try {
                 val rendered = withContext(Dispatchers.IO) {
-                    StaffScoreEngraver.exportScoreToPdfFile(snapshotMel, tmpPdf)
+                    renderMelodyScorePdf(snapshotMel, tmpPdf, notation)
                 }
                 if (!rendered) {
-                    sendMessage("五线谱 PDF 生成失败")
+                    sendMessage("$label PDF 生成失败")
                     return@launch
                 }
                 val res = SessionWorkspaceManager.savePdfToCustomUri(
                     context = appContext,
                     sourcePdfFile = tmpPdf,
-                    targetUri = targetUri
+                    targetUri = targetUri,
+                    notationLabel = label
                 )
                 res.fold(
                     onSuccess = { name ->
-                        sendMessage("五线谱 PDF 已保存到所选目录：$name")
+                        sendMessage("$label PDF 已保存到所选目录：$name")
                     },
                     onFailure = { err ->
                         sendMessage("另存 PDF 失败：${err.message ?: "未知错误"}")
