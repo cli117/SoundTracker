@@ -3648,6 +3648,27 @@ object StaffScoreEngraver {
                             canvas.drawCircle(dotX, dotY, max(1.6f, lineSpacing * 0.20f), dotPaint)
                         }
 
+                        if (atNewSystemStart && chord.tickInBar == 0 && sym.tiedFromPrev) {
+                            computeIncomingSystemTieSpan(
+                                noteOriginX = noteOriginX,
+                                headX = headX,
+                                headRx = headRx,
+                                lineSpacing = lineSpacing,
+                                hasAccidental = accSign != AccidentalSign.NONE,
+                                isWhole = chord.baseDenom == 1
+                            )?.let { (tieStartX, tieEndX) ->
+                                drawTieArc(
+                                    canvas = canvas,
+                                    x1 = tieStartX,
+                                    x2 = tieEndX,
+                                    y = ny,
+                                    curveAbove = !stemUp,
+                                    lineSpacing = lineSpacing,
+                                    color = nColor
+                                )
+                            }
+                        }
+
                         if (sym.tiedToNext) {
                             val tieStartX = headX + headRx * 0.85f
                             val nextX = noteOriginX + ((chord.tickInBar + chord.durTicks) / ticksPerBar.toFloat()) * usableMeasureWidth
@@ -5599,6 +5620,31 @@ object StaffScoreEngraver {
         canvas.drawLine(cx + dx, cy - s * 0.42f, cx + dx, cy + s * 0.95f, vPaint)
         canvas.drawLine(cx - dx, cy - s * 0.26f, cx + dx, cy - s * 0.42f, hPaint)
         canvas.drawLine(cx - dx, cy + s * 0.42f, cx + dx, cy + s * 0.26f, hPaint)
+    }
+
+    /**
+     * Computes the horizontal `(x1, x2)` span for an incoming cross-system tie arc at the first
+     * beat of a wrapped staff system (`atNewSystemStart && tickInBar == 0 && tiedFromPrev`).
+     *
+     * In both `PAGE_SCROLL` and PDF export, `barLeft = noteOriginX - 1.25 * lineSpacing` and the
+     * clef/key signature ends at least `~0.80 * lineSpacing` further left. Clamping to [minStartX]
+     * keeps the arc clear of the clef, key signature, and any courtesy accidental at the new line.
+     */
+    internal fun computeIncomingSystemTieSpan(
+        noteOriginX: Float,
+        headX: Float,
+        headRx: Float,
+        lineSpacing: Float,
+        hasAccidental: Boolean,
+        isWhole: Boolean = false
+    ): Pair<Float, Float>? {
+        val effectiveRx = if (isWhole) headRx * 1.14f else headRx
+        val tieEndX = headX - effectiveRx * (if (hasAccidental) 0.25f else 0.55f)
+        val minStartX = noteOriginX - lineSpacing * (if (hasAccidental) 1.02f else 1.60f)
+        val preferredStartX = tieEndX - lineSpacing * 1.35f
+        val tieStartX = max(minStartX, preferredStartX)
+        if (tieEndX <= tieStartX + max(2f, lineSpacing * 0.25f)) return null
+        return tieStartX to tieEndX
     }
 
     private fun drawTieArc(

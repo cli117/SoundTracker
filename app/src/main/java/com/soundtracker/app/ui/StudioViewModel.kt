@@ -4402,22 +4402,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             sendMessage("${staffLabel}还没有音符或休止符，请先弹入后再点「延音连线」拉长时值")
             return
         }
-        val endingAtCursor = staffNotes.filter { abs(it.resolvedEndTick - cur.cursorTick) <= 12 }
-        val targetIds: Set<String> = when {
-            endingAtCursor.isNotEmpty() -> endingAtCursor.map { it.id }.toSet()
-            cur.selectedNoteId != null && staffNotes.any { it.id == cur.selectedNoteId } -> setOf(cur.selectedNoteId)
-            else -> setOf(staffNotes.last().id)
-        }
+        val addTicks = cur.activeTuplet?.noteTicks ?: cur.noteDuration.ticks
+        val (targetIds, rawNextTick) = cur.resolveTieExtendTargets(staffNotes, addTicks)
 
         pushMelodyUndoSnapshot()
-        val addTicks = cur.activeTuplet?.noteTicks ?: cur.noteDuration.ticks
         val addBeats = addTicks.toFloat() / TICKS_PER_BEAT.toFloat()
-
-        val rawNextTick = if (endingAtCursor.isNotEmpty()) {
-            cur.cursorTick + addTicks
-        } else {
-            staffNotes.filter { it.id in targetIds }.maxOf { it.resolvedEndTick + addTicks }
-        }
 
         val ticksPerBar = cur.ticksPerBar
         var nextBars = cur.totalBars

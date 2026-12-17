@@ -3,6 +3,7 @@ package com.soundtracker.app.melody
 import com.soundtracker.app.dsp.NativeSynthNote
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -841,6 +842,34 @@ data class MelodyStudioUiState(
             }
         }
         return target.coerceIn(0, maxTick)
+    }
+
+    /**
+     * Resolves which note ID(s) on the active staff `延音连线⌒` should lengthen, together with the
+     * unclamped next cursor tick after extending by [addTicks].
+     *
+     * Priority:
+     * 1. The explicitly selected note ([selectedNoteId]) on the active staff — extends only that single
+     *    note (so selecting a note or using `同拍叠音:开`, where [cursorTick] stays at the note's start,
+     *    never hijacks the preceding note ending at [cursorTick]).
+     * 2. All active-staff notes ending right at [cursorTick] (within 12 ticks) — extends a whole chord
+     *    at once when the cursor sits immediately after it with no note selected.
+     * 3. Otherwise, the last note in [staffNotes].
+     */
+    internal fun resolveTieExtendTargets(
+        staffNotes: List<MelodyScoreNote>,
+        addTicks: Int
+    ): Pair<Set<String>, Int> {
+        val selectedNote = selectedNoteId?.let { id -> staffNotes.firstOrNull { it.id == id } }
+        if (selectedNote != null) {
+            return setOf(selectedNote.id) to (selectedNote.resolvedEndTick + addTicks)
+        }
+        val endingAtCursor = staffNotes.filter { abs(it.resolvedEndTick - cursorTick) <= 12 }
+        if (endingAtCursor.isNotEmpty()) {
+            return endingAtCursor.mapTo(LinkedHashSet()) { it.id } to (cursorTick + addTicks)
+        }
+        val lastNote = staffNotes.last()
+        return setOf(lastNote.id) to (lastNote.resolvedEndTick + addTicks)
     }
 
     /**
