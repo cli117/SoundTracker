@@ -1035,6 +1035,7 @@ object StaffScoreEngraver {
             fillAutoRestsInActiveBars = true,
             fillAllBarsWithAutoRests = false
         )
+        val voiceVolumes = ScoreExpressionCompiler.resolveNoteVoiceVolumes(melody)
 
         val visibleFirstBar = floor(scrollX / barWidth).toInt().coerceAtLeast(0)
         val visibleLastBar = (visibleFirstBar + ceil((viewportWidth - clefHeaderWidth) / barWidth).toInt() + 1)
@@ -1233,6 +1234,7 @@ object StaffScoreEngraver {
                 slot1Color = palette.slot1Color,
                 selectedColor = palette.selectedColor,
                 autoRestColor = palette.autoRestColor,
+                voiceVolumes = voiceVolumes,
                 outHitTargets = if (bar in visibleFirstBar..visibleLastBar) hitTargets else null,
                 outChordAnchors = chordAnchors,
                 outTupletObstacles = tupletObstacles,
@@ -1989,6 +1991,7 @@ object StaffScoreEngraver {
             fillAutoRestsInActiveBars = true,
             fillAllBarsWithAutoRests = false
         )
+        val voiceVolumes = ScoreExpressionCompiler.resolveNoteVoiceVolumes(melody)
 
         val subGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.subGridColor
@@ -2331,6 +2334,7 @@ object StaffScoreEngraver {
                     slot1Color = palette.slot1Color,
                     selectedColor = palette.selectedColor,
                     autoRestColor = palette.autoRestColor,
+                    voiceVolumes = voiceVolumes,
                     outHitTargets = hitTargets,
                     outChordAnchors = sysChordAnchors,
                     outTupletObstacles = sysTupletObstacles,
@@ -3358,6 +3362,7 @@ object StaffScoreEngraver {
         slot1Color: Int,
         selectedColor: Int,
         autoRestColor: Int,
+        voiceVolumes: Map<String, ResolvedNoteVoiceVolume> = emptyMap(),
         outHitTargets: MutableList<StaffHitTarget>?,
         outChordAnchors: MutableList<RenderedChordAnchor>,
         outTupletObstacles: MutableList<RenderedTupletObstacle>,
@@ -3566,10 +3571,17 @@ object StaffScoreEngraver {
                     }
 
                     // Ledger lines
+                    val anySel = chord.notes.any { it.sourceNoteId != null && it.sourceNoteId == selectedNoteId }
+                    val allMuted = voiceVolumes.isNotEmpty() &&
+                        chord.notes.all { it.sourceNoteId != null && voiceVolumes[it.sourceNoteId]?.isMuted == true }
                     val minStep = stepList.minOrNull() ?: refMiddleStep
                     val maxStep = stepList.maxOrNull() ?: refMiddleStep
                     val ledgerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = slot0Color
+                        color = if (allMuted && !anySel) {
+                            Color.argb(74, Color.red(slot0Color), Color.green(slot0Color), Color.blue(slot0Color))
+                        } else {
+                            slot0Color
+                        }
                         strokeWidth = max(1.1f, lineSpacing * 0.13f)
                     }
                     val ledgerHalfW = headRx * 1.68f
@@ -3602,10 +3614,22 @@ object StaffScoreEngraver {
                         val headX = cx + shiftX
 
                         val isSel = sym.sourceNoteId != null && sym.sourceNoteId == selectedNoteId
-                        val nColor = when {
+                        val voiceState = sym.sourceNoteId?.let { voiceVolumes[it] }
+                        val isMutedNote = voiceState?.isMuted == true
+                        val baseNoteColor = when {
                             isSel -> selectedColor
                             sym.keyboardSlot == 1 -> slot1Color
                             else -> slot0Color
+                        }
+                        val nColor = if (isMutedNote && !isSel) {
+                            Color.argb(
+                                74,
+                                Color.red(baseNoteColor),
+                                Color.green(baseNoteColor),
+                                Color.blue(baseNoteColor)
+                            )
+                        } else {
+                            baseNoteColor
                         }
 
                         if (isSel) {
@@ -3646,6 +3670,37 @@ object StaffScoreEngraver {
                                 style = Paint.Style.FILL
                             }
                             canvas.drawCircle(dotX, dotY, max(1.6f, lineSpacing * 0.20f), dotPaint)
+                        }
+
+                        // Subtle on-screen micro-dot for manually overridden (non-muted) voice volume; omitted in PDF exports
+                        if (voiceState != null && voiceState.isManualOverride && !isMutedNote && !sym.tiedFromPrev) {
+                            val badgeX = when {
+                                stemUp && accSign == AccidentalSign.NONE && !shiftedSide[ni] -> headX - headRx * 1.42f
+                                !stemUp && !chord.isDotted && !shiftedSide[ni] -> headX + headRx * 1.42f
+                                else -> headX
+                            }
+                            val badgeY = if (badgeX == headX) {
+                                if (stemUp) ny + headRy * 1.55f else ny - headRy * 1.55f
+                            } else {
+                                ny - headRy * 0.78f
+                            }
+                            val badgeR = max(1.55f, lineSpacing * 0.175f)
+                            val badgeColor = when {
+                                isSel -> selectedColor
+                                voiceState.effectiveScale > 1.005f -> Color.rgb(201, 100, 66)
+                                voiceState.effectiveScale < 0.995f -> Color.rgb(181, 110, 34)
+                                else -> Color.rgb(125, 83, 62)
+                            }
+                            val badgeHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = paperBgColor
+                                style = Paint.Style.FILL
+                            }
+                            canvas.drawCircle(badgeX, badgeY, badgeR + max(0.65f, lineSpacing * 0.08f), badgeHaloPaint)
+                            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = badgeColor
+                                style = Paint.Style.FILL
+                            }
+                            canvas.drawCircle(badgeX, badgeY, badgeR, badgePaint)
                         }
 
                         if (atNewSystemStart && chord.tickInBar == 0 && sym.tiedFromPrev) {
@@ -3696,12 +3751,21 @@ object StaffScoreEngraver {
 
                     val lowY = stepToY(minStep, refTopStep, staffTopY, lineSpacing)
                     val highY = stepToY(maxStep, refTopStep, staffTopY, lineSpacing)
-                    val anySel = chord.notes.any { it.sourceNoteId != null && it.sourceNoteId == selectedNoteId }
                     val allSlot1 = chord.notes.all { it.keyboardSlot == 1 }
-                    val sColor = when {
+                    val baseStemColor = when {
                         anySel -> selectedColor
                         allSlot1 -> slot1Color
                         else -> slot0Color
+                    }
+                    val sColor = if (allMuted && !anySel) {
+                        Color.argb(
+                            74,
+                            Color.red(baseStemColor),
+                            Color.green(baseStemColor),
+                            Color.blue(baseStemColor)
+                        )
+                    } else {
+                        baseStemColor
                     }
 
                     if (chord.baseDenom >= 2) {
@@ -3817,6 +3881,9 @@ object StaffScoreEngraver {
                         )
                     }
 
+                    val beamColor = grp.mapNotNull { stemGeoms[it]?.color }
+                        .firstOrNull { Color.alpha(it) > 120 }
+                        ?: firstG.color
                     drawSlantedBeam(
                         canvas = canvas,
                         x1 = firstG.stemX - stemStroke * 0.5f,
@@ -3825,7 +3892,7 @@ object StaffScoreEngraver {
                         y2 = yEnd,
                         thickness = beamThickness,
                         downwardFromLine = stemUp,
-                        color = firstG.color
+                        color = beamColor
                     )
 
                     val secOffset = if (stemUp) beamGap else -beamGap

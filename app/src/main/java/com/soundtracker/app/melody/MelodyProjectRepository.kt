@@ -151,6 +151,8 @@ object MelodyProjectRepository {
         h = 31 * h + state.chordSymbols.hashCode()
         h = 31 * h + state.showChordSymbols.hashCode()
         h = 31 * h + state.chordPlaybackEnabled.hashCode()
+        h = 31 * h + state.upperVoiceVolume.toBits()
+        h = 31 * h + state.lowerVoiceVolume.toBits()
         return h
     }
 
@@ -189,6 +191,8 @@ object MelodyProjectRepository {
         root.put("dualKeyboardStaffRouting", state.dualKeyboardStaffRouting.name)
         root.put("showChordSymbols", state.showChordSymbols)
         root.put("chordPlaybackEnabled", state.chordPlaybackEnabled)
+        root.put("upperVoiceVolume", sanitizeVoiceVolumeScale(state.upperVoiceVolume).toDouble())
+        root.put("lowerVoiceVolume", sanitizeVoiceVolumeScale(state.lowerVoiceVolume).toDouble())
 
         // Time signature
         root.put("timeSignature", JSONObject().apply {
@@ -267,6 +271,9 @@ object MelodyProjectRepository {
                     if (n.accent != null) put("accent", n.accent.name)
                     if (n.hasFermata) put("hasFermata", true)
                     if (n.targetStaff != null) put("targetStaff", n.targetStaff.name)
+                    if (n.volumeScale != null) {
+                        put("volumeScale", sanitizeVoiceVolumeScale(n.volumeScale).toDouble())
+                    }
                 })
             }
         })
@@ -452,6 +459,12 @@ object MelodyProjectRepository {
                     } else {
                         null
                     }
+                    val volumeScale = if (obj.has("volumeScale") && !obj.isNull("volumeScale")) {
+                        val rawScale = obj.optDouble("volumeScale", Double.NaN)
+                        if (rawScale.isFinite()) sanitizeVoiceVolumeScale(rawScale.toFloat()) else null
+                    } else {
+                        null
+                    }
                     notes.add(
                         MelodyScoreNote(
                             id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
@@ -468,7 +481,8 @@ object MelodyProjectRepository {
                             articulation = articulation,
                             accent = accent,
                             hasFermata = obj.optBoolean("hasFermata", false),
-                            targetStaff = targetStaff
+                            targetStaff = targetStaff,
+                            volumeScale = volumeScale
                         )
                     )
                 }
@@ -600,6 +614,12 @@ object MelodyProjectRepository {
             )
             val showChordSymbols = root.optBoolean("showChordSymbols", true)
             val chordPlaybackEnabled = root.optBoolean("chordPlaybackEnabled", true)
+            val upperVoiceVolume = sanitizeVoiceVolumeScale(
+                root.optDouble("upperVoiceVolume", DEFAULT_VOICE_VOLUME_SCALE.toDouble()).toFloat()
+            )
+            val lowerVoiceVolume = sanitizeVoiceVolumeScale(
+                root.optDouble("lowerVoiceVolume", DEFAULT_VOICE_VOLUME_SCALE.toDouble()).toFloat()
+            )
 
             val restoredState = MelodyStudioUiState(
                 scoreTitle = title,
@@ -638,7 +658,9 @@ object MelodyProjectRepository {
                 tempoEvents = tempoEvents,
                 chordSymbols = chordSymbols,
                 showChordSymbols = showChordSymbols,
-                chordPlaybackEnabled = chordPlaybackEnabled
+                chordPlaybackEnabled = chordPlaybackEnabled,
+                upperVoiceVolume = upperVoiceVolume,
+                lowerVoiceVolume = lowerVoiceVolume
             )
             LoadedMelodyProject(
                 projectId = rawProjectId?.takeIf { it != AUTOSAVE_PROJECT_ID },

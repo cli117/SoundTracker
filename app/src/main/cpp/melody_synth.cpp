@@ -32,6 +32,9 @@ constexpr int kSynthFlagMediumBow        = 1 << 8; // Internal: 250ms..440ms sin
 constexpr int kSynthFlagCrispBowStart    = 1 << 9; // Internal: staccato/marcato/fp/accent keeps crisp bow transient
 constexpr int kSynthFlagLegatoEntry      = 1 << 10; // Internal: seamless entry from prior note via equal-power sine attack
 constexpr int kSynthFlagTightOnset       = 1 << 11; // Internal: live keyboard / beat-0 / seek-catchup brisk soft bow
+constexpr int kSynthFlagSuppressVelCrisp = 1 << 12; // Public: voice-volume boost lifts gain without forcing crisp attack
+constexpr float kMinSynthVelocity        = 0.01f;
+constexpr float kMaxSynthVelocity        = 1.80f;
 
 inline bool isStringsProfile(const InstrumentFxProfile& prof) {
     return prof.presetNumber == kStringsEnsemblePreset;
@@ -853,7 +856,8 @@ std::vector<ScheduledSeqNote> buildShapedSynthSequence(
             } else if (ev.durationFrames < mediumBowFrames) {
                 ev.flags |= kSynthFlagMediumBow;
             }
-            if ((ev.flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 || ev.velocity > 1.01f) {
+            const bool velTriggeredCrisp = (ev.flags & kSynthFlagSuppressVelCrisp) == 0 && ev.velocity > 1.01f;
+            if ((ev.flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 || velTriggeredCrisp) {
                 ev.flags |= kSynthFlagCrispBowStart;
             }
         }
@@ -973,7 +977,7 @@ std::vector<ScheduledSeqNote> buildShapedSynthSequence(
             for (size_t k = 0; k < count; ++k) {
                 ScheduledSeqNote& ev = notes[c.begin + k];
                 if (count >= 3 && k > 0 && k + 1 < count) {
-                    ev.velocity = std::clamp(ev.velocity * 0.92f, 0.05f, 1.25f);
+                    ev.velocity = std::clamp(ev.velocity * 0.92f, kMinSynthVelocity, kMaxSynthVelocity);
                 }
 
                 int64_t chordOffsetFrames = 0;
@@ -1368,7 +1372,7 @@ static bool triggerExpressiveChannelNoteOn(
         enforceStringsChannelPolyphonyCap(f, channel, modTracker);
     }
 
-    const float midiVel = std::clamp(rawVelocity, 0.05f, 1.0f);
+    const float midiVel = std::clamp(rawVelocity, kMinSynthVelocity, 1.0f);
     const unsigned int notePlayIdx = f->voicePlayIndex;
     const int ok = tsf_channel_note_on(f, channel, key, midiVel);
     if (!ok) return false;
@@ -1376,14 +1380,15 @@ static bool triggerExpressiveChannelNoteOn(
     if (outPlayIndex) *outPlayIndex = notePlayIdx;
 
     const float extraDb = (rawVelocity > 1.002f)
-        ? 20.0f * std::log10(std::min(rawVelocity, 1.26f))
+        ? 20.0f * std::log10(std::min(rawVelocity, kMaxSynthVelocity))
         : 0.0f;
 
     const bool isBass = !isStrings && isFingeredBassProfile(prof);
     const bool isCelesta = !isStrings && isCelestaProfile(prof);
     if (f->voices && !isStrings && (extraDb > 0.0f || isBass || isCelesta)) {
+        const bool velTriggeredCrisp = (flags & kSynthFlagSuppressVelCrisp) == 0 && rawVelocity > 1.01f;
         const bool crisp = (flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 ||
-                           rawVelocity > 1.01f;
+                           velTriggeredCrisp;
         const float velFilterScale = std::clamp(
             (crisp ? 0.38f : 0.26f) + (crisp ? 0.62f : 0.74f) * midiVel,
             0.26f,
@@ -1441,9 +1446,10 @@ static bool triggerExpressiveChannelNoteOn(
     }
 
     if (f->voices && isStrings) {
+        const bool velTriggeredCrisp = (flags & kSynthFlagSuppressVelCrisp) == 0 && rawVelocity > 1.01f;
         const bool isCrispBow =
             (flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck | kSynthFlagCrispBowStart)) != 0 ||
-            rawVelocity > 1.01f;
+            velTriggeredCrisp;
         const bool isLegatoBow =
             !isCrispBow && ((flags & (kSynthFlagLegatoEntry | kSynthFlagLegatoOverlap)) != 0);
         const bool isTightOnset = !isCrispBow && ((flags & kSynthFlagTightOnset) != 0);
@@ -1798,7 +1804,8 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
     const int idx = (slot == 1) ? 1 : 0;
     const int liveCh = (idx == 1) ? 2 : 0;
     const int key = std::clamp(midiNote, 0, 127);
-    const float vel = std::clamp(velocity, 0.05f, 1.0f);
+    if (velocity <= 0.0005f) return;
+    const float vel = std::clamp(velocity, kMinSynthVelocity, kMaxSynthVelocity);
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->ensureSynthInitialized(sampleRate_);
     if (impl_->synth) {
@@ -1823,6 +1830,9 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
         float extraDelaySec = 0.0f;
         float liveGlideSemitones = 0.0f;
         int liveFlags = isStrings ? kSynthFlagTightOnset : 0;
+        if (vel > 1.002f) {
+            liveFlags |= kSynthFlagSuppressVelCrisp;
+        }
         if (isStrings) {
             const int64_t nowFrame = impl_->renderedLiveFrames;
             const int64_t chordWin = std::max<int64_t>(64, static_cast<int64_t>(0.014 * sampleRate_));
@@ -2048,7 +2058,7 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
                     const int slotIdx = (ev.slot == 1) ? 1 : 0;
                     const int seqCh = (slotIdx == 1) ? 3 : 1;
                     const int key = std::clamp(ev.midiNote, 0, 127);
-                    const float vel = std::clamp(ev.velocity, 0.05f, 1.25f);
+                    const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
                     const InstrumentFxProfile& prof = impl_->slotProfiles[slotIdx];
                     const bool isStrings = isStringsProfile(prof);
                     const int triggerFlags = canTriggerPreRolledCatchup
@@ -2362,7 +2372,7 @@ bool renderMelodySequenceToWav(
                 const int seqCh = isSlot1 ? 3 : 1;
                 const InstrumentFxProfile& prof = isSlot1 ? secondaryProfile : primaryProfile;
                 const int key = std::clamp(ev.midiNote, 0, 127);
-                const float vel = std::clamp(ev.velocity, 0.05f, 1.25f);
+                const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
                 const bool isStrings = isStringsProfile(prof);
                 if (!isStrings) {
                     releaseChannelKeyWithCustomSustain(

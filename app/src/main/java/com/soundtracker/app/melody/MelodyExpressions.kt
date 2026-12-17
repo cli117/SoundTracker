@@ -20,6 +20,8 @@ object NoteSynthFlags {
     const val LEGATO_OVERLAP = 1 shl 2    // Interior Slur note smooth legato connection
     const val FORTEPIANO_DUCK = 1 shl 3   // `fp` strong attack followed by immediate soft sustain
     const val CONTIGUOUS_NEXT = 1 shl 4   // Immediately followed by another note on same slot with no rest gap
+    // Bits 5..11 are reserved for internal C++ synthesis state in `melody_synth.cpp`.
+    const val SUPPRESS_VELOCITY_CRISP = 1 shl 12 // Voice-volume boost lifts gain without forcing crisp/accent attack
 }
 
 /**
@@ -368,6 +370,129 @@ object ScoreExpressionCompiler {
 
     private const val FERMATA_STRETCH_RATIO = 1.80
     private const val TEMPO_SUBDIV_TICKS = 20 // 1/12th of a quarter note for ultra-smooth rit./accel.
+    const val MIN_COMPILED_NOTE_VELOCITY = 0.01f
+    const val MAX_COMPILED_NOTE_VELOCITY = 1.80f
+    private const val MAX_VOICE_OVERLAP_THRESHOLD_TICKS = 15
+
+    internal fun voiceOverlapThresholdTicks(durATicks: Int, durBTicks: Int): Int {
+        val minDur = min(durATicks, durBTicks).coerceAtLeast(1)
+        return min(MAX_VOICE_OVERLAP_THRESHOLD_TICKS, max(1, minDur / 2))
+    }
+
+    /**
+     * Resolves the unified cross-staff voice role (`UPPER` / `LOWER` / `SOLO`) and effective volume multiplier
+     * (`0.0f..1.5f`) for every pitched note in [notes].
+     *
+     * Rules:
+     * - Considers all pitched score notes across both staves and keyboard slots (above-staff chord symbols are excluded).
+     * - Muted (`0%`) notes remain in the overlap set so muting a lower voice does not shift the upper voice back to `SOLO`.
+     * - Two notes overlap when their `[startTick, endTick)` intersection meets [voiceOverlapThresholdTicks], so held notes
+     *   count as the same interval while strictly contiguous notes and tiny unquantized grazes do not.
+     * - Any note with at least one higher overlapping note is `LOWER`; otherwise if it has at least one lower overlapping
+     *   note it is `UPPER`; solo notes and pure unisons stay `SOLO` (`100%`).
+     * - A note's explicit [MelodyScoreNote.volumeScale] overrides the global role multiplier.
+     */
+    fun resolveNoteVoiceVolumes(
+        notes: List<MelodyScoreNote>,
+        upperVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE,
+        lowerVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE
+    ): Map<String, ResolvedNoteVoiceVolume> {
+        val pitched = notes.filterNot { it.isRest }
+        if (pitched.isEmpty()) return emptyMap()
+
+        val safeUpper = sanitizeVoiceVolumeScale(upperVoiceVolume)
+        val safeLower = sanitizeVoiceVolumeScale(lowerVoiceVolume)
+        val sorted = pitched.sortedWith(
+            compareBy<MelodyScoreNote> { it.resolvedStartTick }
+                .thenBy { it.resolvedEndTick }
+                .thenBy { it.midiNote }
+        )
+        val count = sorted.size
+        val hasHigher = BooleanArray(count)
+        val hasLower = BooleanArray(count)
+
+        for (i in 0 until count) {
+            val a = sorted[i]
+            val aStart = a.resolvedStartTick
+            val aEnd = a.resolvedEndTick
+            val aDur = (aEnd - aStart).coerceAtLeast(1)
+            for (j in (i + 1) until count) {
+                val b = sorted[j]
+                val bStart = b.resolvedStartTick
+                if (bStart >= aEnd) break
+                val bEnd = b.resolvedEndTick
+                val overlap = min(aEnd, bEnd) - bStart
+                val threshold = voiceOverlapThresholdTicks(aDur, (bEnd - bStart).coerceAtLeast(1))
+                if (overlap < threshold) continue
+                when {
+                    a.midiNote > b.midiNote -> {
+                        hasLower[i] = true
+                        hasHigher[j] = true
+                    }
+                    b.midiNote > a.midiNote -> {
+                        hasHigher[i] = true
+                        hasLower[j] = true
+                    }
+                }
+            }
+        }
+
+        val out = HashMap<String, ResolvedNoteVoiceVolume>(count * 2)
+        for (i in 0 until count) {
+            val n = sorted[i]
+            val role = when {
+                hasHigher[i] -> VoiceBalanceRole.LOWER
+                hasLower[i] -> VoiceBalanceRole.UPPER
+                else -> VoiceBalanceRole.SOLO
+            }
+            val globalScale = when (role) {
+                VoiceBalanceRole.UPPER -> safeUpper
+                VoiceBalanceRole.LOWER -> safeLower
+                VoiceBalanceRole.SOLO -> DEFAULT_VOICE_VOLUME_SCALE
+            }
+            val manualScale = n.volumeScale?.let { sanitizeVoiceVolumeScale(it) }
+            val effectiveScale = manualScale ?: globalScale
+            out[n.id] = ResolvedNoteVoiceVolume(
+                noteId = n.id,
+                role = role,
+                globalScale = globalScale,
+                manualScale = manualScale,
+                effectiveScale = effectiveScale
+            )
+        }
+        return out
+    }
+
+    fun resolveNoteVoiceVolumes(melody: MelodyStudioUiState): Map<String, ResolvedNoteVoiceVolume> =
+        resolveNoteVoiceVolumes(melody.notes, melody.upperVoiceVolume, melody.lowerVoiceVolume)
+
+    /**
+     * Returns the pitched note matching [anchorNoteId] together with every other pitched note overlapping it
+     * (by [voiceOverlapThresholdTicks]), ordered from highest pitch to lowest pitch for the interval volume editor.
+     */
+    fun resolveOverlappingNoteGroup(
+        notes: List<MelodyScoreNote>,
+        anchorNoteId: String
+    ): List<MelodyScoreNote> {
+        val anchor = notes.firstOrNull { !it.isRest && it.id == anchorNoteId } ?: return emptyList()
+        val aStart = anchor.resolvedStartTick
+        val aEnd = anchor.resolvedEndTick
+        val aDur = (aEnd - aStart).coerceAtLeast(1)
+        val group = notes.filter { other ->
+            if (other.isRest) return@filter false
+            if (other.id == anchor.id) return@filter true
+            val bStart = other.resolvedStartTick
+            val bEnd = other.resolvedEndTick
+            val overlap = min(aEnd, bEnd) - max(aStart, bStart)
+            overlap >= voiceOverlapThresholdTicks(aDur, (bEnd - bStart).coerceAtLeast(1))
+        }
+        return group.sortedWith(
+            compareByDescending<MelodyScoreNote> { it.midiNote }
+                .thenBy { it.resolvedStartTick }
+                .thenByDescending { it.id == anchor.id }
+                .thenBy { it.keyboardSlot }
+        )
+    }
 
     fun buildTempoMap(
         melody: MelodyStudioUiState,
@@ -708,6 +833,12 @@ object ScoreExpressionCompiler {
         val barBeatsD = melody.quarterBeatsPerBar.toDouble().coerceAtLeast(0.25)
 
         val pitchedNotes = melody.notes.filterNot { it.isRest }
+        val voiceVolumeMap = resolveNoteVoiceVolumes(pitchedNotes, melody.upperVoiceVolume, melody.lowerVoiceVolume)
+        val audibleNoteIds = voiceVolumeMap.values
+            .asSequence()
+            .filterNot { it.isMuted }
+            .map { it.noteId }
+            .toHashSet()
 
         // Precompute multi-note Slur groups scoped per staff (`(slurGroupId, StaffPart) -> sorted distinct onset ticks`)
         data class SlurPhraseMeta(
@@ -717,7 +848,7 @@ object ScoreExpressionCompiler {
         )
         val slurMetaMap = HashMap<Pair<String, StaffPart>, SlurPhraseMeta>()
         pitchedNotes
-            .filter { it.slurGroupId != null }
+            .filter { it.slurGroupId != null && it.id in audibleNoteIds }
             .groupBy { it.slurGroupId!! to it.resolvedStaffPart(melody.grandStaffEnabled) }
             .forEach { (key, list) ->
                 val distinctOnsets = list.map { it.resolvedStartTick }.distinct().sorted()
@@ -737,6 +868,12 @@ object ScoreExpressionCompiler {
 
         val nativeNotes = ArrayList<NativeSynthNote>(pitchedNotes.size + melody.chordSymbols.size * 4)
         for (n in pitchedNotes) {
+            val voiceState = voiceVolumeMap[n.id]
+            val voiceScale = voiceState?.effectiveScale ?: DEFAULT_VOICE_VOLUME_SCALE
+            if (voiceScale <= VOICE_VOLUME_MUTE_EPSILON) {
+                continue
+            }
+
             val rawStartTick = n.resolvedStartTick
             val rawDurTicks = n.resolvedDurationTicks
             val endTick = rawStartTick + rawDurTicks
@@ -760,13 +897,14 @@ object ScoreExpressionCompiler {
 
             val hasContiguousNextOnSlot = pitchedNotes.any { other ->
                 other.id != n.id &&
+                    other.id in audibleNoteIds &&
                     other.keyboardSlot.coerceIn(0, 1) == slotIdx &&
                     abs(other.resolvedStartTick - endTick) <= 10
             }
 
-            // 1. Dynamic + Accent Velocity Calculation
+            // 1. Dynamic + Accent Velocity Calculation (voice volume multiplies AFTER dynamics so `pp..ff` preserves balance)
             val dynRes = dynEval.evaluateAtTick(rawStartTick, n.velocity)
-            var finalVel = dynRes.velocity
+            var baseVel = dynRes.velocity
             var flags = NoteSynthFlags.NONE
             if (dynRes.isFortepiano) {
                 flags = flags or NoteSynthFlags.FORTEPIANO_DUCK
@@ -784,16 +922,20 @@ object ScoreExpressionCompiler {
 
             // Interior slurred notes (without explicit accent) receive a gentle legato re-attack
             if (isAfterSlurAttack && n.accent == null && !dynRes.isFortepiano) {
-                finalVel *= 0.95f
+                baseVel *= 0.95f
             }
 
             n.articulation?.let { art ->
-                finalVel *= art.velocityScale
+                baseVel *= art.velocityScale
             }
             n.accent?.let { acc ->
-                finalVel = max(finalVel + acc.velocityBoost, acc.minVelocity)
+                baseVel = max(baseVel + acc.velocityBoost, acc.minVelocity)
             }
-            finalVel = finalVel.coerceIn(0.12f, 1.22f)
+            val preVoiceVel = baseVel.coerceIn(0.12f, 1.22f)
+            val finalVel = (preVoiceVel * voiceScale).coerceIn(MIN_COMPILED_NOTE_VELOCITY, MAX_COMPILED_NOTE_VELOCITY)
+            if (voiceScale > 1.001f && preVoiceVel <= 1.01f && n.accent == null && !dynRes.isFortepiano) {
+                flags = flags or NoteSynthFlags.SUPPRESS_VELOCITY_CRISP
+            }
 
             // 3. Acoustic Gate Duration & Damper Release Flags
             var actualDurFrames: Long = when (val art = n.articulation) {
@@ -822,6 +964,7 @@ object ScoreExpressionCompiler {
                             // if same pitch, leave a tiny 10ms re-articulation gap; if different pitch, overlap by +22ms for true Legato!
                             val samePitchImmediateNext = pitchedNotes.any { other ->
                                 other.id != n.id &&
+                                    other.id in audibleNoteIds &&
                                     other.keyboardSlot == n.keyboardSlot &&
                                     other.midiNote == n.midiNote &&
                                     abs(other.resolvedStartTick - endTick) <= 10
@@ -993,6 +1136,112 @@ object ScoreExpressionCompiler {
             tempoMap = tempoMap,
             metronomePulseFrames = metroFrames,
             metronomePulseAccents = metroAccents
+        )
+    }
+
+    /**
+     * Resolves the effective live-preview velocity (`0f` when muted, otherwise `0.01f..1.80f`) for a single note,
+     * applying the exact same prevailing dynamic mark / hairpin, accent, articulation, and voice-volume balance
+     * as [compilePlaybackSchedule].
+     */
+    fun resolveEffectivePreviewVelocity(
+        melody: MelodyStudioUiState,
+        noteId: String
+    ): Float {
+        val target = melody.notes.firstOrNull { !it.isRest && it.id == noteId } ?: return 0f
+        val voiceState = resolveNoteVoiceVolumes(melody)[noteId]
+        val voiceScale = voiceState?.effectiveScale ?: DEFAULT_VOICE_VOLUME_SCALE
+        if (voiceScale <= VOICE_VOLUME_MUTE_EPSILON) return 0f
+
+        val dynEval = DynamicTimelineEvaluator(melody.dynamicMarks, melody.hairpins)
+        val dynRes = dynEval.evaluateAtTick(target.resolvedStartTick, target.velocity)
+        var baseVel = dynRes.velocity
+        target.articulation?.let { baseVel *= it.velocityScale }
+        target.accent?.let { baseVel = max(baseVel + it.velocityBoost, it.minVelocity) }
+        val preVoiceVel = baseVel.coerceIn(0.12f, 1.22f)
+        return (preVoiceVel * voiceScale).coerceIn(MIN_COMPILED_NOTE_VELOCITY, MAX_COMPILED_NOTE_VELOCITY)
+    }
+
+    /**
+     * Builds relative-time audition events for [noteIds] (simultaneous when sharing an onset,
+     * or preserving BPM-aware relative offsets for staggered overlapping held notes),
+     * omitting muted (`0%`) notes and clamping total hold durations for responsive UI audition.
+     */
+    fun buildVoiceGroupPreviewEvents(
+        melody: MelodyStudioUiState,
+        noteIds: Collection<String>,
+        sampleRate: Int = MELODY_SAMPLE_RATE
+    ): List<VoiceGroupPreviewEvent> {
+        if (noteIds.isEmpty()) return emptyList()
+        val idSet = noteIds.toHashSet()
+        val targets = melody.notes.filter { !it.isRest && it.id in idSet }
+        if (targets.isEmpty()) return emptyList()
+
+        val sr = sampleRate.coerceAtLeast(22050)
+        val tempoMap = buildTempoMap(melody, sr)
+        val dynEval = DynamicTimelineEvaluator(melody.dynamicMarks, melody.hairpins)
+        val voiceMap = resolveNoteVoiceVolumes(melody)
+        val barBeatsD = melody.quarterBeatsPerBar.toDouble().coerceAtLeast(0.25)
+
+        val baseTick = targets.minOf { it.resolvedStartTick }
+        val baseFrame = tempoMap.tickToFrame(
+            if (melody.swingPreset.isEnabled && targets.all { it.tuplet == null }) {
+                melody.swingPreset.warpBeat(baseTick.toDouble() / TICKS_PER_BEAT.toDouble(), barBeatsD) * TICKS_PER_BEAT.toDouble()
+            } else {
+                baseTick.toDouble()
+            }
+        )
+
+        val events = ArrayList<VoiceGroupPreviewEvent>(targets.size)
+        for (n in targets) {
+            val voiceScale = voiceMap[n.id]?.effectiveScale ?: DEFAULT_VOICE_VOLUME_SCALE
+            if (voiceScale <= VOICE_VOLUME_MUTE_EPSILON) continue
+            val startTick = n.resolvedStartTick
+            val endTick = n.resolvedEndTick
+            val dynRes = dynEval.evaluateAtTick(startTick, n.velocity)
+            var baseVel = dynRes.velocity
+            n.articulation?.let { baseVel *= it.velocityScale }
+            n.accent?.let { baseVel = max(baseVel + it.velocityBoost, it.minVelocity) }
+            val preVoiceVel = baseVel.coerceIn(0.12f, 1.22f)
+            val vel = (preVoiceVel * voiceScale).coerceIn(MIN_COMPILED_NOTE_VELOCITY, MAX_COMPILED_NOTE_VELOCITY)
+
+            val wStart = if (melody.swingPreset.isEnabled && n.tuplet == null) {
+                melody.swingPreset.warpBeat(startTick.toDouble() / TICKS_PER_BEAT.toDouble(), barBeatsD) * TICKS_PER_BEAT.toDouble()
+            } else {
+                startTick.toDouble()
+            }
+            val wEnd = if (melody.swingPreset.isEnabled && n.tuplet == null) {
+                melody.swingPreset.warpBeat(endTick.toDouble() / TICKS_PER_BEAT.toDouble(), barBeatsD) * TICKS_PER_BEAT.toDouble()
+            } else {
+                endTick.toDouble()
+            }
+            val startFrame = tempoMap.tickToFrame(wStart)
+            val endFrame = tempoMap.tickToFrame(wEnd)
+            val relStartMs = (((startFrame - baseFrame).coerceAtLeast(0L) * 1000L) / sr.toLong()).coerceAtMost(2400L)
+            val rawHoldMs = (((endFrame - startFrame).coerceAtLeast(512L) * 1000L) / sr.toLong())
+            val slotIdx = n.keyboardSlot.coerceIn(0, 1)
+            val inst = if (slotIdx == 1) melody.secondaryInstrument else melody.instrument
+            val minHold = if (inst == StudioInstrument.STRINGS_ENSEMBLE) 420L else 260L
+            val holdMs = rawHoldMs.coerceIn(minHold, 1400L)
+            events += VoiceGroupPreviewEvent(
+                noteId = n.id,
+                slot = slotIdx,
+                midiNote = n.midiNote.coerceIn(12, 108),
+                velocity = vel,
+                relativeStartMs = relStartMs,
+                holdMs = holdMs
+            )
+        }
+        if (events.isEmpty()) return emptyList()
+        val minRelStartMs = events.minOf { it.relativeStartMs }
+        val normalized = if (minRelStartMs > 0L) {
+            events.map { it.copy(relativeStartMs = (it.relativeStartMs - minRelStartMs).coerceAtLeast(0L)) }
+        } else {
+            events
+        }
+        return normalized.sortedWith(
+            compareBy<VoiceGroupPreviewEvent> { it.relativeStartMs }
+                .thenBy { it.midiNote }
         )
     }
 }

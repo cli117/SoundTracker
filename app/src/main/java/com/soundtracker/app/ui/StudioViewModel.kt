@@ -33,6 +33,7 @@ import com.soundtracker.app.dsp.NativeAudioEngine
 import com.soundtracker.app.dsp.VocalEngineMode
 import com.soundtracker.app.dsp.VocalSeparationOutcome
 import com.soundtracker.app.melody.DEFAULT_REST_MIDI
+import com.soundtracker.app.melody.DEFAULT_VOICE_VOLUME_SCALE
 import com.soundtracker.app.melody.DualKeyboardStaffRouting
 import com.soundtracker.app.melody.DynamicLevel
 import com.soundtracker.app.melody.HairpinType
@@ -78,6 +79,8 @@ import com.soundtracker.app.melody.TOTAL_VIRTUAL_WHITE_KEYS
 import com.soundtracker.app.melody.TempoEventKind
 import com.soundtracker.app.melody.TempoTerm
 import com.soundtracker.app.melody.TimeSignature
+import com.soundtracker.app.melody.VOICE_VOLUME_MUTE_EPSILON
+import com.soundtracker.app.melody.sanitizeVoiceVolumeScale
 import com.soundtracker.app.melody.TouchGuardMode
 import com.soundtracker.app.melody.TupletPreset
 import com.soundtracker.app.storage.EphemeralStorageInfo
@@ -3193,6 +3196,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         chordSymbols = mel.chordSymbols,
         showChordSymbols = mel.showChordSymbols,
         chordPlaybackEnabled = mel.chordPlaybackEnabled,
+        upperVoiceVolume = mel.upperVoiceVolume,
+        lowerVoiceVolume = mel.lowerVoiceVolume,
         dynamicMarks = mel.dynamicMarks,
         hairpins = mel.hairpins,
         tempoEvents = mel.tempoEvents
@@ -3275,6 +3280,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chordSymbols = snap.chordSymbols,
                     showChordSymbols = snap.showChordSymbols,
                     chordPlaybackEnabled = snap.chordPlaybackEnabled,
+                    upperVoiceVolume = snap.upperVoiceVolume,
+                    lowerVoiceVolume = snap.lowerVoiceVolume,
                     dynamicMarks = snap.dynamicMarks,
                     hairpins = snap.hairpins,
                     tempoEvents = snap.tempoEvents,
@@ -3323,6 +3330,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chordSymbols = snap.chordSymbols,
                     showChordSymbols = snap.showChordSymbols,
                     chordPlaybackEnabled = snap.chordPlaybackEnabled,
+                    upperVoiceVolume = snap.upperVoiceVolume,
+                    lowerVoiceVolume = snap.lowerVoiceVolume,
                     dynamicMarks = snap.dynamicMarks,
                     hairpins = snap.hairpins,
                     tempoEvents = snap.tempoEvents,
@@ -3417,6 +3426,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chordSymbols = demo.chordSymbols,
                     showChordSymbols = true,
                     chordPlaybackEnabled = true,
+                    upperVoiceVolume = DEFAULT_VOICE_VOLUME_SCALE,
+                    lowerVoiceVolume = DEFAULT_VOICE_VOLUME_SCALE,
                     dynamicMarks = demo.dynamicMarks,
                     hairpins = demo.hairpins,
                     tempoEvents = demo.tempoEvents,
@@ -4867,17 +4878,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             melodyPlayer.seekTransport(tickToSeekFrame(currentMelodyTempoMap(cur), targetTick))
             return
         }
-        val selected = noteId?.let { id -> _uiState.value.melody.notes.firstOrNull { it.id == id } }
-        if (selected != null && !selected.isRest && !_uiState.value.melody.isPlaying && !_uiState.value.melody.isRecording) {
-            previewNoteJob?.cancel()
-            val slot = selected.keyboardSlot.coerceIn(0, 1)
-            val activeInst = if (slot == 1) _uiState.value.melody.secondaryInstrument else _uiState.value.melody.instrument
-            val previewHoldMs = if (activeInst == StudioInstrument.STRINGS_ENSEMBLE) 420L else 240L
-            previewNoteJob = viewModelScope.launch {
-                melodyPlayer.noteOn(slot, selected.midiNote, selected.velocity)
-                delay(previewHoldMs)
-                melodyPlayer.noteOff(slot, selected.midiNote)
-            }
+        val curMel = _uiState.value.melody
+        val selected = noteId?.let { id -> curMel.notes.firstOrNull { it.id == id } }
+        if (selected != null && !selected.isRest && !curMel.isPlaying && !curMel.isRecording) {
+            previewMelodyVoiceNote(selected.id)
         }
     }
 
@@ -5606,6 +5610,126 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             delay(460L)
             for ((midi, _) in voiced) {
                 melodyPlayer.noteOff(slot, midi)
+            }
+        }
+    }
+
+    fun setMelodyVoiceBalance(
+        upperVolume: Float,
+        lowerVolume: Float,
+        recordUndo: Boolean = true
+    ) {
+        val safeUpper = sanitizeVoiceVolumeScale(upperVolume)
+        val safeLower = sanitizeVoiceVolumeScale(lowerVolume)
+        val cur = _uiState.value.melody
+        if (abs(cur.upperVoiceVolume - safeUpper) < 0.0005f &&
+            abs(cur.lowerVoiceVolume - safeLower) < 0.0005f
+        ) {
+            return
+        }
+        if (recordUndo) {
+            pushMelodyUndoSnapshot()
+        }
+        _uiState.update { st ->
+            st.copy(
+                melody = st.melody.copy(
+                    upperVoiceVolume = safeUpper,
+                    lowerVoiceVolume = safeLower
+                )
+            )
+        }
+        syncMelodySequenceToEngine()
+    }
+
+    fun setMelodyNoteVolumeScale(
+        noteId: String,
+        volumeScale: Float?,
+        recordUndo: Boolean = true
+    ) {
+        val safeScale = volumeScale?.let { sanitizeVoiceVolumeScale(it) }
+        val cur = _uiState.value.melody
+        val target = cur.notes.firstOrNull { !it.isRest && it.id == noteId } ?: return
+        val unchanged = if (target.volumeScale == null && safeScale == null) {
+            true
+        } else if (target.volumeScale != null && safeScale != null) {
+            abs(target.volumeScale - safeScale) < 0.0005f
+        } else {
+            false
+        }
+        if (unchanged) return
+        if (recordUndo) {
+            pushMelodyUndoSnapshot()
+        }
+        _uiState.update { st ->
+            val updated = st.melody.notes.map { n ->
+                if (n.id == noteId) n.copy(volumeScale = safeScale) else n
+            }
+            st.copy(melody = st.melody.copy(notes = updated))
+        }
+        syncMelodySequenceToEngine()
+    }
+
+    fun resetAllMelodyNoteVolumeOverrides() {
+        val cur = _uiState.value.melody
+        if (cur.manualVoiceVolumeOverrideCount == 0) return
+        pushMelodyUndoSnapshot()
+        _uiState.update { st ->
+            val updated = st.melody.notes.map { n ->
+                if (n.volumeScale != null) n.copy(volumeScale = null) else n
+            }
+            st.copy(melody = st.melody.copy(notes = updated))
+        }
+        syncMelodySequenceToEngine()
+    }
+
+    fun previewMelodyVoiceNote(noteId: String) {
+        val cur = _uiState.value.melody
+        if (cur.isPlaying || cur.isRecording) return
+        val target = cur.notes.firstOrNull { !it.isRest && it.id == noteId } ?: return
+        val effectiveVel = ScoreExpressionCompiler.resolveEffectivePreviewVelocity(cur, noteId)
+        previewNoteJob?.cancel()
+        if (effectiveVel <= VOICE_VOLUME_MUTE_EPSILON) return
+        if (cur.soundFontLoaded) {
+            melodyPlayer.startAudioEngine()
+        }
+        val slot = target.keyboardSlot.coerceIn(0, 1)
+        val activeInst = if (slot == 1) cur.secondaryInstrument else cur.instrument
+        val previewHoldMs = if (activeInst == StudioInstrument.STRINGS_ENSEMBLE) 420L else 260L
+        previewNoteJob = viewModelScope.launch {
+            melodyPlayer.noteOn(slot, target.midiNote, effectiveVel)
+            try {
+                delay(previewHoldMs)
+            } finally {
+                melodyPlayer.noteOff(slot, target.midiNote)
+            }
+        }
+    }
+
+    fun previewMelodyVoiceGroup(anchorNoteId: String) {
+        val cur = _uiState.value.melody
+        if (cur.isPlaying || cur.isRecording) return
+        val group = ScoreExpressionCompiler.resolveOverlappingNoteGroup(cur.notes, anchorNoteId)
+        if (group.isEmpty()) return
+        val events = ScoreExpressionCompiler.buildVoiceGroupPreviewEvents(cur, group.map { it.id })
+        previewNoteJob?.cancel()
+        melodyPlayer.allNotesOff()
+        if (events.isEmpty()) return
+        if (cur.soundFontLoaded) {
+            melodyPlayer.startAudioEngine()
+        }
+        previewNoteJob = viewModelScope.launch {
+            events.forEach { ev ->
+                launch {
+                    if (ev.relativeStartMs > 0L) {
+                        delay(ev.relativeStartMs)
+                    }
+                    melodyPlayer.noteOn(ev.slot, ev.midiNote, ev.velocity)
+                    try {
+                        delay(ev.holdMs)
+                    } finally {
+                        melodyPlayer.noteOff(ev.slot, ev.midiNote)
+                    }
+                }
             }
         }
     }

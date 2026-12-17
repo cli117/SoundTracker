@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +45,8 @@ import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
@@ -131,6 +134,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import com.soundtracker.app.melody.DEFAULT_VOICE_VOLUME_SCALE
 import com.soundtracker.app.melody.DynamicLevel
 import com.soundtracker.app.melody.DualKeyboardStaffRouting
 import com.soundtracker.app.melody.HairpinType
@@ -140,17 +144,22 @@ import com.soundtracker.app.melody.KeyboardDeckGeometry
 import com.soundtracker.app.melody.KeyboardLayoutPreferences
 import com.soundtracker.app.melody.KeyboardLayoutProfile
 import com.soundtracker.app.melody.MAX_MELODY_BARS
+import com.soundtracker.app.melody.MAX_VOICE_VOLUME_SCALE
+import com.soundtracker.app.melody.MIN_VOICE_VOLUME_SCALE
 import com.soundtracker.app.melody.MelodyChordHelper
 import com.soundtracker.app.melody.MelodyInputMode
 import com.soundtracker.app.melody.MelodyProjectSummary
+import com.soundtracker.app.melody.MelodyScoreNote
 import com.soundtracker.app.melody.MelodyStudioUiState
 import com.soundtracker.app.melody.MusicalNotationHelper
 import com.soundtracker.app.melody.NoteAccent
 import com.soundtracker.app.melody.NoteArticulation
 import com.soundtracker.app.melody.NoteDurationPreset
 import com.soundtracker.app.melody.PianoTouchGuardConfig
+import com.soundtracker.app.melody.ResolvedNoteVoiceVolume
 import com.soundtracker.app.melody.ReverbPreset
 import com.soundtracker.app.melody.ScoreChordSymbol
+import com.soundtracker.app.melody.ScoreExpressionCompiler
 import com.soundtracker.app.melody.ScorePdfNotation
 import com.soundtracker.app.melody.ScoreTempoEvent
 import com.soundtracker.app.melody.ScoreViewMode
@@ -168,6 +177,9 @@ import com.soundtracker.app.melody.TempoTerm
 import com.soundtracker.app.melody.TimeSignature
 import com.soundtracker.app.melody.TouchGuardMode
 import com.soundtracker.app.melody.TupletPreset
+import com.soundtracker.app.melody.VoiceBalancePreset
+import com.soundtracker.app.melody.VoiceBalanceRole
+import com.soundtracker.app.melody.sanitizeVoiceVolumeScale
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -271,6 +283,11 @@ fun MelodyStudioScreen(
     onDeleteHairpin: (String) -> Unit,
     onUpsertTempoEvent: (ScoreTempoEvent) -> Unit,
     onDeleteTempoEvent: (String) -> Unit,
+    onVoiceBalanceChange: (upperVolume: Float, lowerVolume: Float, recordUndo: Boolean) -> Unit,
+    onNoteVolumeScaleChange: (noteId: String, volumeScale: Float?, recordUndo: Boolean) -> Unit,
+    onResetAllNoteVolumeOverrides: () -> Unit,
+    onPreviewVoiceNote: (String) -> Unit,
+    onPreviewVoiceGroup: (String) -> Unit,
     onNewBlankProject: () -> Unit,
     onSaveProject: (overwriteCurrent: Boolean, customTitle: String?) -> Unit,
     onLoadProject: (String) -> Unit,
@@ -301,6 +318,7 @@ fun MelodyStudioScreen(
     var showTouchGuardDialog by remember { mutableStateOf(false) }
     var showMelodySettingsDialog by remember { mutableStateOf(false) }
     var showCursorJumpDialog by remember { mutableStateOf(false) }
+    var voiceVolumeDialogNoteId by remember { mutableStateOf<String?>(null) }
     // null = closed, 0 = 奏法·连线, 1 = 力度·渐变, 2 = 速度·变速
     var expressionDialogTab by remember { mutableStateOf<Int?>(null) }
     // null = closed, 0 = primary keyboard sustain dialog, 1 = secondary keyboard sustain dialog
@@ -315,6 +333,16 @@ fun MelodyStudioScreen(
     }
     val activeKeyAtCursor = melody.keySignatureAtTick(activeFocusTick)
     val preferFlatsOnKeyboard = activeKeyAtCursor.prefersFlats
+    val selectedPitchedNote = melody.selectedNote?.takeIf { !it.isRest }
+    val selectedNoteVoiceState = remember(
+        selectedPitchedNote?.id,
+        selectedPitchedNote?.volumeScale,
+        melody.notes,
+        melody.upperVoiceVolume,
+        melody.lowerVoiceVolume
+    ) {
+        selectedPitchedNote?.let { ScoreExpressionCompiler.resolveNoteVoiceVolumes(melody)[it.id] }
+    }
 
     val openSmartExpressionDialog: () -> Unit = {
         when (melody.selectedAnnotation) {
@@ -565,10 +593,14 @@ fun MelodyStudioScreen(
                                 showBackspace = melody.inputMode == MelodyInputMode.STEP_INPUT,
                                 hasSelectedNote = melody.selectedNoteId != null,
                                 hasSelectedAnnotation = melody.selectedAnnotation != null,
+                                selectedNoteVoiceState = selectedNoteVoiceState,
                                 showTextLabels = true,
                                 onUndo = onUndo,
                                 onRedo = onRedo,
                                 onBackspace = onBackspaceNote,
+                                onEditSelectedVolume = {
+                                    selectedPitchedNote?.let { voiceVolumeDialogNoteId = it.id }
+                                },
                                 onEditSelectedExpression = openSmartExpressionDialog,
                                 onDeleteSelected = onDeleteSelectedItem
                             )
@@ -645,10 +677,14 @@ fun MelodyStudioScreen(
                                 showBackspace = melody.inputMode == MelodyInputMode.STEP_INPUT,
                                 hasSelectedNote = melody.selectedNoteId != null,
                                 hasSelectedAnnotation = melody.selectedAnnotation != null,
+                                selectedNoteVoiceState = selectedNoteVoiceState,
                                 showTextLabels = showUndoLabels,
                                 onUndo = onUndo,
                                 onRedo = onRedo,
                                 onBackspace = onBackspaceNote,
+                                onEditSelectedVolume = {
+                                    selectedPitchedNote?.let { voiceVolumeDialogNoteId = it.id }
+                                },
                                 onEditSelectedExpression = openSmartExpressionDialog,
                                 onDeleteSelected = onDeleteSelectedItem
                             )
@@ -931,6 +967,8 @@ fun MelodyStudioScreen(
                 },
                 onSelectReverb = onSelectReverb,
                 onSwingPresetChange = onSwingPresetChange,
+                onVoiceBalanceChange = onVoiceBalanceChange,
+                onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides,
                 onToggleLoop = onToggleLoop,
                 onToggleDualKeyboard = onToggleDualKeyboard,
                 onToggleDualKeyboardStaffRouting = onToggleDualKeyboardStaffRouting,
@@ -1193,7 +1231,22 @@ fun MelodyStudioScreen(
             onDeleteHairpin = onDeleteHairpin,
             onUpsertTempoEvent = onUpsertTempoEvent,
             onDeleteTempoEvent = onDeleteTempoEvent,
+            onVoiceBalanceChange = onVoiceBalanceChange,
+            onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides,
             onDismiss = { expressionDialogTab = null }
+        )
+    }
+
+    voiceVolumeDialogNoteId?.let { anchorNoteId ->
+        NoteVoiceVolumeDialog(
+            melody = melody,
+            anchorNoteId = anchorNoteId,
+            onNoteVolumeScaleChange = onNoteVolumeScaleChange,
+            onVoiceBalanceChange = onVoiceBalanceChange,
+            onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides,
+            onPreviewVoiceNote = onPreviewVoiceNote,
+            onPreviewVoiceGroup = onPreviewVoiceGroup,
+            onDismiss = { voiceVolumeDialogNoteId = null }
         )
     }
 
@@ -2428,10 +2481,12 @@ private fun ThumbUndoRedoBackspaceCluster(
     showBackspace: Boolean,
     hasSelectedNote: Boolean,
     hasSelectedAnnotation: Boolean,
+    selectedNoteVoiceState: ResolvedNoteVoiceVolume?,
     showTextLabels: Boolean,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onBackspace: () -> Unit,
+    onEditSelectedVolume: () -> Unit,
     onEditSelectedExpression: () -> Unit,
     onDeleteSelected: () -> Unit
 ) {
@@ -2453,6 +2508,24 @@ private fun ThumbUndoRedoBackspaceCluster(
                 onClick = onDeleteSelected
             )
         } else if (hasSelectedNote) {
+            if (selectedNoteVoiceState != null) {
+                val volLabel = when {
+                    selectedNoteVoiceState.isMuted -> "静音"
+                    selectedNoteVoiceState.isManualOverride -> "音量${selectedNoteVoiceState.effectivePercent}%"
+                    else -> "音量"
+                }
+                val volColor = when {
+                    selectedNoteVoiceState.isMuted -> DangerRed
+                    selectedNoteVoiceState.isManualOverride -> CyanPrimary
+                    else -> AmberMastering
+                }
+                MelodyTinyToggle(
+                    label = volLabel,
+                    active = selectedNoteVoiceState.isMuted || selectedNoteVoiceState.isManualOverride,
+                    activeColor = volColor,
+                    onClick = onEditSelectedVolume
+                )
+            }
             MelodyTinyToggle(
                 label = "记号",
                 active = true,
@@ -3144,7 +3217,8 @@ private fun MelodyUnifiedTopBar(
         melody.sustainPedal ||
         (melody.dualKeyboardEnabled && melody.secondarySustainPedal) ||
         melody.loopPlayback ||
-        melody.scoreViewMode == ScoreViewMode.SINGLE_STRIP
+        melody.scoreViewMode == ScoreViewMode.SINGLE_STRIP ||
+        melody.hasCustomVoiceBalance
 
     Surface(
         color = StudioSurface,
@@ -3814,6 +3888,8 @@ private fun MelodyStudioSettingsDialog(
     onEditSecondarySustainDuration: () -> Unit,
     onSelectReverb: (ReverbPreset) -> Unit,
     onSwingPresetChange: (SwingPreset) -> Unit,
+    onVoiceBalanceChange: (upperVolume: Float, lowerVolume: Float, recordUndo: Boolean) -> Unit,
+    onResetAllNoteVolumeOverrides: () -> Unit,
     onToggleLoop: () -> Unit,
     onToggleDualKeyboard: () -> Unit,
     onToggleDualKeyboardStaffRouting: () -> Unit,
@@ -4151,6 +4227,17 @@ private fun MelodyStudioSettingsDialog(
                                 }
                             }
                         }
+
+                        HorizontalDivider(color = StudioBorder)
+
+                        GlobalVoiceBalanceSection(
+                            melody = melody,
+                            containerColor = StudioSurface,
+                            onVoiceBalanceChange = onVoiceBalanceChange,
+                            onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides
+                        )
+
+                        HorizontalDivider(color = StudioBorder)
 
                         // Loop Playback Toggle
                         Row(
@@ -4533,7 +4620,9 @@ private fun InteractiveStaffScoreCanvas(
         melody.dynamicMarks,
         melody.hairpins,
         melody.tempoEvents,
-        melody.keySignatureEvents
+        melody.keySignatureEvents,
+        melody.upperVoiceVolume,
+        melody.lowerVoiceVolume
     ) {
         StaffScoreEngraver.computePageStaffLayout(
             viewportWidth = canvasSize.width.toFloat().coerceAtLeast(180f),
@@ -6544,6 +6633,8 @@ private fun ScoreExpressionStudioDialog(
     onDeleteHairpin: (String) -> Unit,
     onUpsertTempoEvent: (ScoreTempoEvent) -> Unit,
     onDeleteTempoEvent: (String) -> Unit,
+    onVoiceBalanceChange: (upperVolume: Float, lowerVolume: Float, recordUndo: Boolean) -> Unit,
+    onResetAllNoteVolumeOverrides: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
@@ -7140,6 +7231,15 @@ private fun ScoreExpressionStudioDialog(
                                 }
                             }
                         }
+
+                        HorizontalDivider(color = StudioBorder)
+
+                        GlobalVoiceBalanceSection(
+                            melody = melody,
+                            containerColor = StudioSurfaceElevated,
+                            onVoiceBalanceChange = onVoiceBalanceChange,
+                            onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides
+                        )
 
                         if (melody.dynamicMarks.isNotEmpty() || melody.hairpins.isNotEmpty()) {
                             HorizontalDivider(color = StudioBorder)
@@ -10201,4 +10301,626 @@ private fun MelodyCursorJumpDialog(
             }
         }
     )
+}
+
+
+// ============================================================================
+// Voice Volume Balance (`声部可选音量`: Global High/Low + Per-Interval Editor)
+// ============================================================================
+
+private fun snapVoiceVolumeFivePercent(raw: Float): Float {
+    val safe = sanitizeVoiceVolumeScale(raw)
+    return ((safe * 20f).roundToInt() * 0.05f).coerceIn(MIN_VOICE_VOLUME_SCALE, MAX_VOICE_VOLUME_SCALE)
+}
+
+private fun formatVoiceVolumeLabel(scale: Float): String {
+    val pct = (sanitizeVoiceVolumeScale(scale) * 100f).roundToInt().coerceIn(0, 150)
+    return if (pct == 0) "静音 0%" else "$pct%"
+}
+
+@Composable
+private fun GlobalVoiceBalanceSection(
+    melody: MelodyStudioUiState,
+    containerColor: Color,
+    onVoiceBalanceChange: (upperVolume: Float, lowerVolume: Float, recordUndo: Boolean) -> Unit,
+    onResetAllNoteVolumeOverrides: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val upper = sanitizeVoiceVolumeScale(melody.upperVoiceVolume)
+    val lower = sanitizeVoiceVolumeScale(melody.lowerVoiceVolume)
+    val upperPct = (upper * 100f).roundToInt()
+    val lowerPct = (lower * 100f).roundToInt()
+    val isCustomGlobal = kotlin.math.abs(upper - DEFAULT_VOICE_VOLUME_SCALE) >= 0.005f ||
+        kotlin.math.abs(lower - DEFAULT_VOICE_VOLUME_SCALE) >= 0.005f
+    val overrideCount = melody.manualVoiceVolumeOverrideCount
+
+    var upperDragUndoCaptured by remember { mutableStateOf(false) }
+    var lowerDragUndoCaptured by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, if (isCustomGlobal) CyanPrimary.copy(alpha = 0.45f) else StudioBorder),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = null,
+                        tint = if (isCustomGlobal) CyanPrimary else TextSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "声部音量平衡（高 / 低）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "高 $upperPct% · 低 $lowerPct%",
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isCustomGlobal) CyanPrimary else TextMuted,
+                    maxLines = 1
+                )
+            }
+
+            Text(
+                text = "跨单/双行统一按音高划分：含持音重叠时最高音为高声部、其余为低声部，独音保持 100%，并按比例叠加在 pp~ff 力度上。",
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp,
+                color = TextSecondary
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                VoiceBalancePreset.entries.forEach { preset ->
+                    MelodyTinyToggle(
+                        label = preset.label,
+                        active = preset.matches(upper, lower),
+                        activeColor = if (preset == VoiceBalancePreset.MUTE_LOWER) DangerRed else CyanPrimary,
+                        onClick = {
+                            upperDragUndoCaptured = false
+                            lowerDragUndoCaptured = false
+                            onVoiceBalanceChange(preset.upperScale, preset.lowerScale, true)
+                        }
+                    )
+                }
+            }
+
+            VoiceVolumeSliderRow(
+                label = "高声部（最高音）",
+                value = upper,
+                accentColor = CyanPrimary,
+                onValueChange = { raw ->
+                    val snapped = snapVoiceVolumeFivePercent(raw)
+                    if (kotlin.math.abs(snapped - upper) >= 0.0005f) {
+                        val recordUndo = !upperDragUndoCaptured
+                        upperDragUndoCaptured = true
+                        onVoiceBalanceChange(snapped, lower, recordUndo)
+                    }
+                },
+                onValueChangeFinished = {
+                    upperDragUndoCaptured = false
+                }
+            )
+
+            VoiceVolumeSliderRow(
+                label = "低声部（其余重叠音）",
+                value = lower,
+                accentColor = AmberMastering,
+                onValueChange = { raw ->
+                    val snapped = snapVoiceVolumeFivePercent(raw)
+                    if (kotlin.math.abs(snapped - lower) >= 0.0005f) {
+                        val recordUndo = !lowerDragUndoCaptured
+                        lowerDragUndoCaptured = true
+                        onVoiceBalanceChange(upper, snapped, recordUndo)
+                    }
+                },
+                onValueChangeFinished = {
+                    lowerDragUndoCaptured = false
+                }
+            )
+
+            if (overrideCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "已有 $overrideCount 个单音手动覆盖",
+                        fontSize = 10.5.sp,
+                        color = TextMuted
+                    )
+                    MelodyTinyToggle(
+                        label = "全部恢复跟随全局",
+                        active = false,
+                        activeColor = DangerRed,
+                        onClick = onResetAllNoteVolumeOverrides
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceVolumeSliderRow(
+    label: String,
+    value: Float,
+    accentColor: Color,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit
+) {
+    val isMuted = value <= 0.0005f
+    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = label,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary
+            )
+            Text(
+                text = formatVoiceVolumeLabel(value),
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = when {
+                    isMuted -> DangerRed
+                    kotlin.math.abs(value - DEFAULT_VOICE_VOLUME_SCALE) >= 0.005f -> accentColor
+                    else -> TextSecondary
+                }
+            )
+        }
+        Slider(
+            value = value.coerceIn(MIN_VOICE_VOLUME_SCALE, MAX_VOICE_VOLUME_SCALE),
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            valueRange = MIN_VOICE_VOLUME_SCALE..MAX_VOICE_VOLUME_SCALE,
+            colors = SliderDefaults.colors(
+                thumbColor = if (isMuted) DangerRed else accentColor,
+                activeTrackColor = if (isMuted) DangerRed else accentColor,
+                inactiveTrackColor = StudioBorder
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+        )
+    }
+}
+
+@Composable
+private fun NoteVoiceVolumeDialog(
+    melody: MelodyStudioUiState,
+    anchorNoteId: String,
+    onNoteVolumeScaleChange: (noteId: String, volumeScale: Float?, recordUndo: Boolean) -> Unit,
+    onVoiceBalanceChange: (upperVolume: Float, lowerVolume: Float, recordUndo: Boolean) -> Unit,
+    onResetAllNoteVolumeOverrides: () -> Unit,
+    onPreviewVoiceNote: (String) -> Unit,
+    onPreviewVoiceGroup: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val groupNotes = remember(melody.notes, anchorNoteId) {
+        ScoreExpressionCompiler.resolveOverlappingNoteGroup(melody.notes, anchorNoteId)
+    }
+    val anchorNote = groupNotes.firstOrNull { it.id == anchorNoteId }
+    if (anchorNote == null || groupNotes.isEmpty()) {
+        LaunchedEffect(anchorNoteId) { onDismiss() }
+        return
+    }
+
+    val voiceMap = remember(melody.notes, melody.upperVoiceVolume, melody.lowerVoiceVolume) {
+        ScoreExpressionCompiler.resolveNoteVoiceVolumes(melody)
+    }
+    val hasAudibleInGroup = groupNotes.any { voiceMap[it.id]?.isMuted != true }
+    val canPreview = !melody.isPlaying && !melody.isRecording
+    var showGlobalPanel by remember { mutableStateOf(false) }
+
+    val upperPct = (sanitizeVoiceVolumeScale(melody.upperVoiceVolume) * 100f).roundToInt()
+    val lowerPct = (sanitizeVoiceVolumeScale(melody.lowerVoiceVolume) * 100f).roundToInt()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioSurface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (groupNotes.size > 1) "音程 / 声部音量" else "单音音量",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (groupNotes.size > 1) {
+                            "${formatScorePositionLabel(anchorNote.resolvedStartTick, melody)} · 共 ${groupNotes.size} 个重叠音（高→低）"
+                        } else {
+                            "${formatScorePositionLabel(anchorNote.resolvedStartTick, melody)} · 当前为独音"
+                        },
+                        fontSize = 11.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (groupNotes.size > 1) {
+                    val btnShape = RoundedCornerShape(8.dp)
+                    val enabled = canPreview && hasAudibleInGroup
+                    Surface(
+                        shape = btnShape,
+                        color = if (enabled) CyanPrimary else StudioSurfaceElevated,
+                        border = BorderStroke(1.dp, if (enabled) CyanPrimary else StudioBorder),
+                        modifier = Modifier
+                            .height(29.dp)
+                            .clip(btnShape)
+                            .clickable(enabled = enabled) { onPreviewVoiceGroup(anchorNoteId) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "试听整组",
+                                tint = if (enabled) OnAccentLight else TextMuted,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "试听整组",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (enabled) OnAccentLight else TextMuted,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                groupNotes.forEach { note ->
+                    val state = voiceMap[note.id] ?: ResolvedNoteVoiceVolume(
+                        noteId = note.id,
+                        role = VoiceBalanceRole.SOLO,
+                        globalScale = DEFAULT_VOICE_VOLUME_SCALE,
+                        manualScale = note.volumeScale?.let { sanitizeVoiceVolumeScale(it) },
+                        effectiveScale = note.volumeScale?.let { sanitizeVoiceVolumeScale(it) }
+                            ?: DEFAULT_VOICE_VOLUME_SCALE
+                    )
+                    val isAnchor = note.id == anchorNoteId
+                    val preferFlats = melody.keySignatureAtTick(note.resolvedStartTick).prefersFlats
+                    val noteName = MusicalNotationHelper.midiToNoteName(note.midiNote, preferFlats)
+                    val offsetTag = if (kotlin.math.abs(note.resolvedStartTick - anchorNote.resolvedStartTick) > 6) {
+                        "${melody.barNumberAtTick(note.resolvedStartTick)}:${melody.beatNumberAtTick(note.resolvedStartTick)}"
+                    } else {
+                        null
+                    }
+                    val staffTag = if (melody.grandStaffEnabled) {
+                        if (note.resolvedStaffPart(true) == StaffPart.BASS) "下行𝄢" else "上行𝄞"
+                    } else {
+                        null
+                    }
+                    NoteVoiceVolumeRowItem(
+                        note = note,
+                        noteName = noteName,
+                        staffTag = staffTag,
+                        offsetTag = offsetTag,
+                        voiceState = state,
+                        isAnchor = isAnchor,
+                        canPreview = canPreview,
+                        onNoteVolumeScaleChange = onNoteVolumeScaleChange,
+                        onPreviewVoiceNote = onPreviewVoiceNote
+                    )
+                }
+
+                // Inline collapsible global high/low balance shortcut
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = StudioSurfaceElevated,
+                    border = BorderStroke(1.dp, StudioBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { showGlobalPanel = !showGlobalPanel }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "全局平衡：高 $upperPct% · 低 $lowerPct%",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = if (showGlobalPanel) "收起" else "调整全局",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = CyanPrimary
+                            )
+                            Icon(
+                                imageVector = if (showGlobalPanel) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = CyanPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (showGlobalPanel) {
+                    GlobalVoiceBalanceSection(
+                        melody = melody,
+                        containerColor = StudioSurfaceElevated,
+                        onVoiceBalanceChange = onVoiceBalanceChange,
+                        onResetAllNoteVolumeOverrides = onResetAllNoteVolumeOverrides
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VioletAccent,
+                    contentColor = OnAccentLight
+                )
+            ) {
+                Text("完成", fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun NoteVoiceVolumeRowItem(
+    note: MelodyScoreNote,
+    noteName: String,
+    staffTag: String?,
+    offsetTag: String?,
+    voiceState: ResolvedNoteVoiceVolume,
+    isAnchor: Boolean,
+    canPreview: Boolean,
+    onNoteVolumeScaleChange: (noteId: String, volumeScale: Float?, recordUndo: Boolean) -> Unit,
+    onPreviewVoiceNote: (String) -> Unit
+) {
+    var dragUndoCaptured by remember(note.id) { mutableStateOf(false) }
+    val accentColor = when {
+        voiceState.isMuted -> DangerRed
+        voiceState.isManualOverride -> CyanPrimary
+        voiceState.role == VoiceBalanceRole.UPPER -> CyanPrimary
+        voiceState.role == VoiceBalanceRole.LOWER -> AmberMastering
+        else -> VioletAccent
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = StudioSurfaceElevated,
+        border = BorderStroke(
+            width = if (isAnchor) 1.3.dp else 1.dp,
+            color = if (isAnchor) CyanPrimary.copy(alpha = 0.72f) else StudioBorder
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp)
+                ) {
+                    Text(
+                        text = noteName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (voiceState.isMuted) TextMuted else TextPrimary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = accentColor.copy(alpha = 0.13f),
+                        border = BorderStroke(0.8.dp, accentColor.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = voiceState.role.shortLabel,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = accentColor,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    if (staffTag != null) {
+                        Text(
+                            text = staffTag,
+                            fontSize = 9.5.sp,
+                            color = TextMuted,
+                            maxLines = 1
+                        )
+                    }
+                    if (offsetTag != null) {
+                        Text(
+                            text = offsetTag,
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextMuted,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = formatVoiceVolumeLabel(voiceState.effectiveScale),
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = if (voiceState.isMuted) DangerRed else if (voiceState.isManualOverride) CyanPrimary else TextPrimary
+                        )
+                        Text(
+                            text = if (voiceState.isManualOverride) "手动覆盖" else "跟随全局",
+                            fontSize = 9.sp,
+                            color = if (voiceState.isManualOverride) CyanPrimary else TextMuted
+                        )
+                    }
+                    val playEnabled = canPreview && !voiceState.isMuted
+                    Surface(
+                        shape = CircleShape,
+                        color = if (playEnabled) StudioSurface else StudioSurface.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, if (playEnabled) StudioBorder else StudioBorder.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = playEnabled) { onPreviewVoiceNote(note.id) }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (voiceState.isMuted) {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                },
+                                contentDescription = if (voiceState.isMuted) "已静音" else "试听此音",
+                                tint = if (voiceState.isMuted) DangerRed.copy(alpha = 0.65f) else if (playEnabled) CyanPrimary else TextMuted,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Slider(
+                value = voiceState.effectiveScale.coerceIn(MIN_VOICE_VOLUME_SCALE, MAX_VOICE_VOLUME_SCALE),
+                onValueChange = { raw ->
+                    val snapped = snapVoiceVolumeFivePercent(raw)
+                    if (kotlin.math.abs(snapped - voiceState.effectiveScale) >= 0.0005f) {
+                        val recordUndo = !dragUndoCaptured
+                        dragUndoCaptured = true
+                        onNoteVolumeScaleChange(note.id, snapped, recordUndo)
+                    }
+                },
+                onValueChangeFinished = {
+                    if (dragUndoCaptured) {
+                        dragUndoCaptured = false
+                        onPreviewVoiceNote(note.id)
+                    }
+                },
+                valueRange = MIN_VOICE_VOLUME_SCALE..MAX_VOICE_VOLUME_SCALE,
+                colors = SliderDefaults.colors(
+                    thumbColor = accentColor,
+                    activeTrackColor = accentColor,
+                    inactiveTrackColor = StudioBorder
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                val quickPresets = listOf(
+                    0.00f to "静音",
+                    0.50f to "50%",
+                    0.80f to "80%",
+                    1.00f to "100%",
+                    1.30f to "130%"
+                )
+                quickPresets.forEach { (scale, label) ->
+                    val active = voiceState.isManualOverride &&
+                        kotlin.math.abs((voiceState.manualScale ?: -1f) - scale) < 0.005f
+                    MelodyTinyToggle(
+                        label = label,
+                        active = active,
+                        activeColor = if (scale == 0f) DangerRed else CyanPrimary,
+                        onClick = {
+                            dragUndoCaptured = false
+                            onNoteVolumeScaleChange(note.id, scale, true)
+                            if (scale > 0f) {
+                                onPreviewVoiceNote(note.id)
+                            }
+                        }
+                    )
+                }
+                if (voiceState.isManualOverride) {
+                    MelodyTinyToggle(
+                        label = "跟随全局",
+                        active = false,
+                        activeColor = EmeraldLossless,
+                        onClick = {
+                            dragUndoCaptured = false
+                            onNoteVolumeScaleChange(note.id, null, true)
+                            if (voiceState.globalScale > 0f) {
+                                onPreviewVoiceNote(note.id)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
 }

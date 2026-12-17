@@ -120,6 +120,21 @@ const val PIANO_MAX_MIDI = 108
 const val TOTAL_VIRTUAL_WHITE_KEYS = 50
 const val DEFAULT_REST_MIDI = 71      // B4 (middle line of treble staff, silent)
 const val DEFAULT_SUSTAIN_DURATION_SEC = 0.850f
+const val MIN_VOICE_VOLUME_SCALE = 0.0f
+const val DEFAULT_VOICE_VOLUME_SCALE = 1.0f
+const val MAX_VOICE_VOLUME_SCALE = 1.5f
+const val VOICE_VOLUME_MUTE_EPSILON = 0.0005f
+
+/**
+ * Clamps and normalizes a voice-volume multiplier (`0.0f..1.5f`, i.e. `0%..150%`),
+ * rounding to whole percentage points and treating non-finite inputs as `100%`.
+ */
+fun sanitizeVoiceVolumeScale(raw: Float): Float {
+    if (!raw.isFinite()) return DEFAULT_VOICE_VOLUME_SCALE
+    val clamped = raw.coerceIn(MIN_VOICE_VOLUME_SCALE, MAX_VOICE_VOLUME_SCALE)
+    val snappedPct = (clamped * 100f).roundToInt().coerceIn(0, 150)
+    return snappedPct / 100f
+}
 
 enum class StudioInstrument(
     val displayName: String,
@@ -570,6 +585,60 @@ enum class DualKeyboardStaffRouting(val label: String, val shortLabel: String) {
     FOLLOW_ACTIVE_STAFF("双排均写当前选中行", "跟随选中行")
 }
 
+/**
+ * Acoustic role resolved for a pitched [MelodyScoreNote] among all overlapping notes across the score.
+ */
+enum class VoiceBalanceRole(val label: String, val shortLabel: String) {
+    SOLO("独音", "独音"),
+    UPPER("高声部", "高声部"),
+    LOWER("低声部", "低声部")
+}
+
+/**
+ * Resolved per-note voice-volume state shared by playback compilation, audition preview,
+ * interactive 5-line staff subtle cues, and the interval volume editor.
+ */
+data class ResolvedNoteVoiceVolume(
+    val noteId: String,
+    val role: VoiceBalanceRole,
+    val globalScale: Float,
+    val manualScale: Float?,
+    val effectiveScale: Float
+) {
+    val isManualOverride: Boolean get() = manualScale != null
+    val isMuted: Boolean get() = effectiveScale <= VOICE_VOLUME_MUTE_EPSILON
+    val effectivePercent: Int get() = (effectiveScale * 100f).roundToInt().coerceIn(0, 150)
+}
+
+/**
+ * Quick-pick global voice balance presets (`0%..150%`) shown above the upper/lower voice sliders.
+ */
+enum class VoiceBalancePreset(
+    val label: String,
+    val upperScale: Float,
+    val lowerScale: Float
+) {
+    BALANCED("均衡", 1.00f, 1.00f),
+    HIGHLIGHT_UPPER("突出高音", 1.15f, 0.60f),
+    HIGHLIGHT_LOWER("突出低音", 0.60f, 1.15f),
+    MUTE_LOWER("静音低音", 1.00f, 0.00f);
+
+    fun matches(upper: Float, lower: Float): Boolean =
+        abs(upper - upperScale) < 0.005f && abs(lower - lowerScale) < 0.005f
+}
+
+/**
+ * One scheduled preview voice event produced by [ScoreExpressionCompiler.buildVoiceGroupPreviewEvents].
+ */
+data class VoiceGroupPreviewEvent(
+    val noteId: String,
+    val slot: Int,
+    val midiNote: Int,
+    val velocity: Float,
+    val relativeStartMs: Long,
+    val holdMs: Long
+)
+
 data class MelodyScoreNote(
     val id: String = UUID.randomUUID().toString(),
     val midiNote: Int,
@@ -585,7 +654,8 @@ data class MelodyScoreNote(
     val articulation: NoteArticulation? = null,
     val accent: NoteAccent? = null,
     val hasFermata: Boolean = false,
-    val targetStaff: StaffPart? = null
+    val targetStaff: StaffPart? = null,
+    val volumeScale: Float? = null // Optional per-note override (`0.0f..1.5f`); null = follow global voice balance
 ) {
     val endBeat: Float get() = startBeat + durationBeats
     val resolvedStartTick: Int
@@ -643,7 +713,9 @@ data class MelodySnapshot(
     val tempoEvents: List<ScoreTempoEvent> = emptyList(),
     val chordSymbols: List<ScoreChordSymbol> = emptyList(),
     val showChordSymbols: Boolean = true,
-    val chordPlaybackEnabled: Boolean = true
+    val chordPlaybackEnabled: Boolean = true,
+    val upperVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE,
+    val lowerVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE
 )
 
 enum class ScoreViewMode(val label: String) {
@@ -695,6 +767,8 @@ data class MelodyStudioUiState(
     val chordSymbols: List<ScoreChordSymbol> = emptyList(),
     val showChordSymbols: Boolean = true,
     val chordPlaybackEnabled: Boolean = true,
+    val upperVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE,
+    val lowerVoiceVolume: Float = DEFAULT_VOICE_VOLUME_SCALE,
     val selectedNoteId: String? = null,
     val selectedAnnotation: SelectedScoreAnnotation? = null,
     val currentProjectId: String? = null,
@@ -719,6 +793,11 @@ data class MelodyStudioUiState(
     val hasPlayableNotes: Boolean
         get() = notes.any { !it.isRest } || (chordPlaybackEnabled && chordSymbols.isNotEmpty())
     val hasMidKeyChanges: Boolean get() = keySignatureEvents.isNotEmpty()
+    val manualVoiceVolumeOverrideCount: Int get() = notes.count { !it.isRest && it.volumeScale != null }
+    val hasCustomVoiceBalance: Boolean
+        get() = abs(upperVoiceVolume - DEFAULT_VOICE_VOLUME_SCALE) >= 0.005f ||
+            abs(lowerVoiceVolume - DEFAULT_VOICE_VOLUME_SCALE) >= 0.005f ||
+            manualVoiceVolumeOverrideCount > 0
 
     val maxPlayableEndTick: Int
         get() {
