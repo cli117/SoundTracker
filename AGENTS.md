@@ -15,7 +15,7 @@
    - **UI 与音频框架**：Jetpack Compose（`compose-bom:2024.10.01` + Material3 + `material-icons-extended`）、Media3 `ExoPlayer 1.5.0`、WorkManager `2.10.0`。
    - **Native C++17 / NDK**：`NDK 27.2.12479018`、`CMake 3.22.1`、目标 ABI 仅 `arm64-v8a` 与 `armeabi-v7a`；核心三方库含预编译 `ONNX Runtime`、`Rubber Band v4.0.0`（静态库）、`libmp3lame`（静态库）、`signalsmith-linear`（FFT）、`TinySoundFont`（`tsf.h`）。
 3. **执行与交付铁律**：
-   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.3 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
+   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.7 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
    - **按指令决定是否安装真机与发布**：
      - 仅当用户要求安装到连接的手机/平板时执行 `adb install -r build/SoundTracker.apk`；若用户说明“只编译打包、不安装”，则只生成 `build/SoundTracker.apk`。
      - 未经用户明确要求，**不要擅自执行 `git commit`、`git push` 或 `./scripts/publish_release.sh` 发版**。
@@ -52,7 +52,7 @@
 ### 3. 乐器打谱与五线谱工坊（`melody/` + `ui/MelodyStudioScreen.kt` + `cpp/melody_synth.cpp`）
 - `melody/MelodyModels.kt`：
   - 统一高精度符号时间轴：`TICKS_PER_BEAT = 240`（四分音符），`TICKS_PER_STEP = 60`（十六分音符）。
-  - 核心数据结构：`StudioInstrument`（11 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯；其中指弹贝斯单谱表使用实音低音谱号 `Bass Clef` 并默认路由至下行谱表）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
+  - 核心数据结构：`StudioInstrument`（12 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯，以及人声合唱·啊 `0:52`；其中指弹贝斯单谱表使用实音低音谱号 `Bass Clef` 并默认路由至下行谱表）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
 - `melody/MelodyKeySignature.kt`：完整五度圈大小调（`-7♭ ~ 0 ~ +7♯`）、中途转调事件 `ScoreKeySignatureEvent`，以及小节内临时升降还原号（`♯ / ♭ / ♮`）推导状态机。
 - `melody/MelodyChords.kt`：谱表上方字母和弦标记 `ScoreChordSymbol`、跟随当前生效调号（含中途转调）的顺阶三和弦/顺阶七和弦智能推荐器、通用字母和弦文本解析器（`parseChordSymbol`，支持升降根音、大小七/属七/减七/半减七/挂留/加九/扩展音与 `/Bass` 斜杠转位）及温暖伴奏声部排布器（支持自动适配高音/低音乐器路由）。
 - `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `MelodyExpressionCompiler`**（将谱面音符、连线滑音/柔弓/颤音表现力参数、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听与离线 WAV 导出）。
@@ -61,7 +61,7 @@
   - 支持可选双行钢琴大谱表（`Grand Staff`，含行首古典花括号联谱号 `{`）与单行低音谱表（指弹贝斯）、上下行独立补齐休止符与符干方向、单点空白智能拍位四舍五入吸附与可拖拽红虚线水滴游标（`mapPageTouchToTickAndStaff` / `mapTouchToTickAndStaff` + 实时拍位气泡 + `◀ [小节:拍] ▶` 步进微调胶囊），以及多层记号垂直防碰撞排版。
 - `melody/MelodyProjectRepository.kt`：版本化 `.stscore.json` 本地多项目存档管理、跨设备导入导出，以及防杀进程丢数据的实时防抖自动保存草稿（`__autosave_draft__`）。
 - `melody/KeyboardLayoutPreferences.kt`：通过 `SharedPreferences` 按 `(手机/平板 × 横竖屏 × 单/双排键盘)` 组合键独立持久化键盘高度、宽度占比、琴键宽度、八度滚动位置与双排折叠状态，以及防误触配置。
-- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐柔弓起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
+- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐与人声合唱的 `ExpressiveMode` 柔起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
 
 ### 4. 多轨切片与混剪工作台（`arranger/` + `ui/ArrangerScreen.kt` + `cpp/multi_track_mixer.cpp`）
 - `arranger/ArrangerModels.kt`：支持 1~10 条弹性音轨、双指缩放时间轴（`6 ~ 120 dp/s`）、中心指针分割、左右裁剪把手、跨轨拖拽磁吸、单段音量、`30` 步撤销重做，以及**可调余弦淡入/淡出系统**（默认 `2.0s`，支持单边最长达到片段完整时长、重叠淡化按比例归一化、`0.1s` 步进与动态滑块上限；底部检查器拆分为 `裁剪/位置`、`音量`、`淡入淡出` 独立子页签与精细弹窗，波形区同步绘制余弦衰减曲线）。
@@ -104,7 +104,7 @@ export ANDROID_HOME="/Users/bytedance/Library/Android/sdk"
 - **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `261 MB`）。
 - **签名说明**：`app/build.gradle.kts` 中 `release` 构建显式配置了 `signingConfig = signingConfigs.getByName("debug")`，既支持 `adb install -r` 直接覆盖安装，也保证本地安装与 OTA 差分更新包签名严格一致，**请勿擅自修改签名配置**。
 - **单元测试体系与约束**：
-  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/StringsExpressionCompileTest.kt`。
+  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/StringsExpressionCompileTest.kt`、`melody/VocalInstrumentsIntegrationTest.kt`。
   - `app/build.gradle.kts` **仅引入纯 `junit:junit:4.13.2`（无 Robolectric / Mockito）**，因此单测中调用 `org.json.JSONObject`、`android.net.Uri` 或 `android.content.Context` 会抛出 `Method ... not mocked`。新增核心算法（淡化、编排、指纹、表达式编译、调号/和弦推导等）应保持纯 Kotlin 无 Android 依赖，以便直接纳入 `testDebugUnitTest`。
 
 ### 2. 真机 / 平板连接与调试命令（仅在用户要求安装或调试时执行）

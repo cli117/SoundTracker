@@ -267,7 +267,24 @@ enum class StudioInstrument(
         gainDb = 0.5f,
         defaultReverb = 0.32f,
         chorusDepth = 0.06f
-    )
+    ),
+    CHOIR_AAHS(
+        displayName = "人声合唱·啊",
+        shortName = "合唱·啊",
+        subtitle = "饱满音乐厅混声啊音合唱 · 适合副歌和声、铺底与弦乐叠混",
+        bank = 0,
+        presetNumber = 52,
+        defaultOctave = 4,
+        gainDb = -4.0f,
+        defaultReverb = 0.46f,
+        chorusDepth = 0.14f
+    );
+
+    val isChoir: Boolean
+        get() = this == CHOIR_AAHS
+
+    val isSustainingExpressive: Boolean
+        get() = this == STRINGS_ENSEMBLE || isChoir
 }
 
 enum class MelodyInputMode(val label: String) {
@@ -974,7 +991,7 @@ data class MelodyStudioUiState(
     /**
      * Selects which synth slot (`0` or `1`) plays above-staff chord symbols (`ScoreChordSymbol`),
      * avoiding low `G2..E4` chord clusters on Bass or high-register wind/bell leads whenever a
-     * full-range polyphonic chordal instrument (Piano / EP / Guitar / Harp / Strings / Marimba) is available.
+     * full-range polyphonic chordal instrument (Piano / EP / Guitar / Harp / Strings / Choir / Marimba) is available.
      */
     fun resolveChordAccompanimentSlot(): Int {
         fun isLeadOrBass(inst: StudioInstrument): Boolean =

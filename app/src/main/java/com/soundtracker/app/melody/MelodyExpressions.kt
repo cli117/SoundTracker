@@ -861,9 +861,9 @@ object ScoreExpressionCompiler {
                 }
             }
 
-        fun slotUsesStringsEnsemble(slot: Int): Boolean {
+        fun slotUsesSustainingExpressive(slot: Int): Boolean {
             val inst = if (slot == 1) melody.secondaryInstrument else melody.instrument
-            return inst.presetNumber == 48
+            return inst.isSustainingExpressive
         }
 
         val nativeNotes = ArrayList<NativeSynthNote>(pitchedNotes.size + melody.chordSymbols.size * 4)
@@ -976,7 +976,7 @@ object ScoreExpressionCompiler {
                             }
                         }
                         isPhraseEndSlurNote -> {
-                            if (slotUsesStringsEnsemble(slotIdx)) {
+                            if (slotUsesSustainingExpressive(slotIdx)) {
                                 if (hasContiguousNextOnSlot) {
                                     nominalDurFrames
                                 } else {
@@ -1035,7 +1035,7 @@ object ScoreExpressionCompiler {
                 val nextChordTick = sortedChords.getOrNull(idx + 1)?.safeTick ?: Int.MAX_VALUE
                 val baseEndTick = min(nextChordTick, barEndTick).coerceAtLeast(cStartTick + TICKS_PER_STEP)
                 val chordHasContiguousNext = nextChordTick != Int.MAX_VALUE && abs(nextChordTick - baseEndTick) <= 10
-                val chordIsStrings = slotUsesStringsEnsemble(chordSlot)
+                val chordIsStrings = slotUsesSustainingExpressive(chordSlot)
 
                 val dynScale = if (hasScoreDyn) {
                     (dynEval.evaluateAtTick(cStartTick, 0.85f).velocity / DynamicLevel.MF.targetVelocity)
@@ -1221,7 +1221,7 @@ object ScoreExpressionCompiler {
             val rawHoldMs = (((endFrame - startFrame).coerceAtLeast(512L) * 1000L) / sr.toLong())
             val slotIdx = n.keyboardSlot.coerceIn(0, 1)
             val inst = if (slotIdx == 1) melody.secondaryInstrument else melody.instrument
-            val minHold = if (inst == StudioInstrument.STRINGS_ENSEMBLE) 420L else 260L
+            val minHold = if (inst.isSustainingExpressive) 420L else 260L
             val holdMs = rawHoldMs.coerceIn(minHold, 1400L)
             events += VoiceGroupPreviewEvent(
                 noteId = n.id,

@@ -3595,15 +3595,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!updated.isPlaying && !updated.isRecording && updated.soundFontLoaded) {
             previewNoteJob?.cancel()
             val previewMidi = ((instrument.defaultOctave + 1) * 12).coerceIn(PIANO_MIN_MIDI, 96)
-            val previewHoldMs = when (instrument) {
-                StudioInstrument.STRINGS_ENSEMBLE -> 560L
-                StudioInstrument.FINGERED_BASS -> 380L
+            val previewHoldMs = when {
+                instrument.isSustainingExpressive -> 560L
+                instrument == StudioInstrument.FINGERED_BASS -> 380L
                 else -> 320L
             }
             previewNoteJob = viewModelScope.launch {
                 melodyPlayer.noteOn(0, previewMidi, 0.78f)
-                delay(previewHoldMs)
-                melodyPlayer.noteOff(0, previewMidi)
+                try {
+                    delay(previewHoldMs)
+                } finally {
+                    melodyPlayer.noteOff(0, previewMidi)
+                }
             }
         }
     }
@@ -3643,22 +3646,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         if (!updated.isPlaying && !updated.isRecording && updated.soundFontLoaded) {
             previewNoteJob?.cancel()
-            val previewMidi = if (instrument == StudioInstrument.FINGERED_BASS) {
+            val previewMidi = if (instrument == StudioInstrument.FINGERED_BASS || instrument.isChoir) {
                 ((instrument.defaultOctave + 1) * 12).coerceIn(PIANO_MIN_MIDI, 96)
             } else {
                 MusicalNotationHelper
                     .whiteKeyIndexToMidi(updated.secondaryScrollWhiteKey.roundToInt())
                     .coerceIn(PIANO_MIN_MIDI, 96)
             }
-            val previewHoldMs = when (instrument) {
-                StudioInstrument.STRINGS_ENSEMBLE -> 560L
-                StudioInstrument.FINGERED_BASS -> 380L
+            val previewHoldMs = when {
+                instrument.isSustainingExpressive -> 560L
+                instrument == StudioInstrument.FINGERED_BASS -> 380L
                 else -> 320L
             }
             previewNoteJob = viewModelScope.launch {
                 melodyPlayer.noteOn(1, previewMidi, 0.78f)
-                delay(previewHoldMs)
-                melodyPlayer.noteOff(1, previewMidi)
+                try {
+                    delay(previewHoldMs)
+                } finally {
+                    melodyPlayer.noteOff(1, previewMidi)
+                }
             }
         }
     }
@@ -5694,7 +5700,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val slot = target.keyboardSlot.coerceIn(0, 1)
         val activeInst = if (slot == 1) cur.secondaryInstrument else cur.instrument
-        val previewHoldMs = if (activeInst == StudioInstrument.STRINGS_ENSEMBLE) 420L else 260L
+        val previewHoldMs = if (activeInst.isSustainingExpressive) 420L else 260L
         previewNoteJob = viewModelScope.launch {
             melodyPlayer.noteOn(slot, target.midiNote, effectiveVel)
             try {
