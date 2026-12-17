@@ -19,6 +19,13 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr int kCelestaPreset = 8;
 constexpr int kFingeredBassPreset = 33;
 constexpr int kStringsEnsemblePreset = 48;
+constexpr int kChoirAahsPreset = 52;
+
+enum class ExpressiveMode {
+    NONE = 0,
+    STRINGS = 1,
+    CHOIR = 2
+};
 
 constexpr int kSynthFlagCrispRelease     = 1 << 0; // Staccato / Staccatissimo / Marcato
 constexpr int kSynthFlagPortatoRelease   = 1 << 1; // Portato / Phrase-end singing release
@@ -36,8 +43,18 @@ constexpr int kSynthFlagSuppressVelCrisp = 1 << 12; // Public: voice-volume boos
 constexpr float kMinSynthVelocity        = 0.01f;
 constexpr float kMaxSynthVelocity        = 1.80f;
 
-inline bool isStringsProfile(const InstrumentFxProfile& prof) {
-    return prof.presetNumber == kStringsEnsemblePreset;
+inline ExpressiveMode resolveExpressiveMode(int bank, int preset) {
+    if (bank == 0 && preset == kStringsEnsemblePreset) return ExpressiveMode::STRINGS;
+    if (bank == 0 && preset == kChoirAahsPreset) return ExpressiveMode::CHOIR;
+    return ExpressiveMode::NONE;
+}
+
+inline ExpressiveMode resolveExpressiveMode(const InstrumentFxProfile& prof) {
+    return resolveExpressiveMode(prof.bank, prof.presetNumber);
+}
+
+inline bool isExpressiveSustaining(const InstrumentFxProfile& prof) {
+    return resolveExpressiveMode(prof) != ExpressiveMode::NONE;
 }
 
 inline bool isFingeredBassProfile(const InstrumentFxProfile& prof) {
@@ -48,10 +65,10 @@ inline bool isCelestaProfile(const InstrumentFxProfile& prof) {
     return prof.presetNumber == kCelestaPreset;
 }
 
-inline float resolveStringsReleaseSec(bool sustainOn, float sustainDurationSec) {
+inline float resolveExpressiveReleaseSec(ExpressiveMode mode, bool sustainOn, float sustainDurationSec) {
     if (!sustainOn) {
-        // tsf.h decays to -80.1 dB over `release` seconds (-20 dB audible tail ~= 0.25 * release -> ~365ms).
-        return 1.45f;
+        // tsf.h decays to -80.1 dB over `release` seconds (-20 dB audible tail ~= 0.25 * release).
+        return (mode == ExpressiveMode::CHOIR) ? 1.38f : 1.45f; // ~345ms choir / ~365ms strings audible tail
     }
     const float clamped = std::clamp(sustainDurationSec, 0.020f, 15.0f);
     if (clamped < 0.60f) {
@@ -87,7 +104,9 @@ tsf* gBaseSoundFont = nullptr;
 void prepareLoadedSoundFontPresets(tsf* sf) {
     if (!sf || !sf->presets) return;
     for (int p = 0; p < sf->presetNum; ++p) {
-        if (sf->presets[p].preset == kStringsEnsemblePreset && sf->presets[p].regions) {
+        const ExpressiveMode presetMode = resolveExpressiveMode(sf->presets[p].bank, sf->presets[p].preset);
+        if (presetMode != ExpressiveMode::NONE && sf->presets[p].regions) {
+            const int openFc = (presetMode == ExpressiveMode::STRINGS) ? 9950 : 13500;
             for (int r = 0; r < sf->presets[p].regionNum; ++r) {
                 struct tsf_region& reg = sf->presets[p].regions[r];
                 reg.modEnvToFilterFc = 0;
@@ -95,7 +114,7 @@ void prepareLoadedSoundFontPresets(tsf* sf) {
                 reg.modLfoToPitch = 0;
                 reg.vibLfoToPitch = 0;
                 reg.modLfoToVolume = 0;
-                reg.initialFilterFc = 9950;
+                reg.initialFilterFc = openFc;
                 reg.initialFilterQ = 0;
                 reg.ampenv.hold = 0.0f;
                 reg.ampenv.decay = 0.0f;
@@ -206,7 +225,8 @@ public:
         float peakCutoffHz,
         float attackSec,
         float initialCurveDb,
-        float glideFromSemitones = 0.0f
+        float glideFromSemitones = 0.0f,
+        ExpressiveMode mode = ExpressiveMode::STRINGS
     ) {
         if (!f || !f->voices || f->voiceNum <= 0) return;
         if (static_cast<int>(slots_.size()) < f->voiceNum) {
@@ -236,8 +256,36 @@ public:
             (static_cast<unsigned int>(playIndex) * 2246822519u);
         const float noteHash01 = static_cast<float>(noteH & 0xFFu) / 255.0f;
         const float notePhase0 = (static_cast<float>((noteH >> 8) & 0xFFu) / 255.0f) * 1.20f;
-        const float sharedVibRateHz = std::clamp(5.08f + 0.30f * reg + 0.20f * noteHash01, 5.05f, 5.58f);
-        const float sharedMaxDepth = std::clamp((0.215f + 0.050f * reg) * (0.92f + 0.14f * velT), 0.205f, 0.270f);
+        float sharedVibRateHz = std::clamp(5.08f + 0.30f * reg + 0.20f * noteHash01, 5.05f, 5.58f);
+        float sharedMaxDepth = std::clamp((0.215f + 0.050f * reg) * (0.92f + 0.14f * velT), 0.205f, 0.270f);
+        float vibDelaySec = 0.155f;
+        float vibRampSec = 0.205f;
+        float vibAmDb = 0.85f;
+        float vibFilterDepth = 0.085f;
+        float glideDurTight = 0.075f;
+        float glideDurLegato = 0.092f;
+        float wanderPitchSemis = 0.0f;
+        float wanderAmpDb = 0.0f;
+        float releaseMinFcHz = 1180.0f;
+        float catchSecTight = 0.036f;
+        float catchSecFresh = 0.042f;
+        float filterRiseMinSec = 0.300f;
+        if (mode == ExpressiveMode::CHOIR) {
+            sharedVibRateHz = std::clamp(4.85f + 0.20f * reg + 0.26f * noteHash01, 4.80f, 5.32f);
+            sharedMaxDepth = std::clamp((0.105f + 0.030f * reg) * (0.90f + 0.14f * velT), 0.095f, 0.145f);
+            vibDelaySec = 0.240f;
+            vibRampSec = 0.340f;
+            vibAmDb = 0.42f;
+            vibFilterDepth = 0.045f;
+            glideDurTight = 0.088f;
+            glideDurLegato = 0.108f;
+            wanderPitchSemis = 0.016f;
+            wanderAmpDb = 0.16f;
+            releaseMinFcHz = 980.0f;
+            catchSecTight = 0.034f;
+            catchSecFresh = 0.040f;
+            filterRiseMinSec = 0.240f;
+        }
 
         int layerIdx = 0;
         for (int i = 0; i < f->voiceNum; ++i) {
@@ -251,7 +299,10 @@ public:
 
             const unsigned int h = noteH ^ (static_cast<unsigned int>(layerIdx) * 1597334677u);
             const float hashDetune01 = static_cast<float>((h >> 8) & 0xFFu) / 255.0f;
-            const float baseLayerDetune = (layerIdx % 2 == 1) ? 0.019f : -0.018f;
+            const float baseLayerDetune = (mode == ExpressiveMode::CHOIR)
+                ? ((layerIdx % 2 == 1) ? 0.020f : -0.020f)
+                : ((layerIdx % 2 == 1) ? 0.019f : -0.018f);
+            const float detuneJitter = (hashDetune01 - 0.5f) * 0.008f;
 
             VoiceModSlot& s = slots_[static_cast<size_t>(i)];
             s.active = true;
@@ -276,10 +327,26 @@ public:
             s.releaseCutoffCaptured = false;
             s.releaseStartCutoffHz = startCutoffHz;
             s.glideStartSemitones = isCrispBow ? 0.0f : glideFromSemitones;
-            s.detuneSemitones = baseLayerDetune + (hashDetune01 - 0.5f) * 0.008f;
-            s.vibPhase = notePhase0 + ((layerIdx % 2 == 1) ? 0.16f : 0.0f);
+            s.detuneSemitones = baseLayerDetune + detuneJitter;
+            s.vibPhase = notePhase0 + ((mode == ExpressiveMode::CHOIR)
+                ? (static_cast<float>(layerIdx) * 0.55f)
+                : ((layerIdx % 2 == 1) ? 0.16f : 0.0f));
             s.vibRateHz = sharedVibRateHz;
             s.maxDepthSemitones = sharedMaxDepth;
+            s.vibDelaySec = vibDelaySec;
+            s.vibRampSec = vibRampSec;
+            s.vibAmDb = vibAmDb;
+            s.vibFilterDepth = vibFilterDepth;
+            s.glideDurTight = glideDurTight;
+            s.glideDurLegato = glideDurLegato;
+            s.wanderPitchSemis = wanderPitchSemis;
+            s.wanderAmpDb = wanderAmpDb;
+            s.wanderPhase1 = (static_cast<float>(h & 0x3FFu) / 1023.0f) * kTwoPi;
+            s.wanderPhase2 = (static_cast<float>((h >> 10) & 0x3FFu) / 1023.0f) * kTwoPi;
+            s.releaseMinFcHz = releaseMinFcHz;
+            s.catchSecTight = catchSecTight;
+            s.catchSecFresh = catchSecFresh;
+            s.filterRiseMinSec = filterRiseMinSec;
 
             tsf_voice_calcpitchratio(
                 v,
@@ -312,8 +379,6 @@ public:
 
         const float sr = std::max(8000.0f, f->outSampleRate);
         const float dt = static_cast<float>(stepSamples) / sr;
-        constexpr float kVibDelaySec = 0.155f;
-        constexpr float kVibRampSec = 0.205f;
         constexpr float kFreshMinLin = 0.0199526f;  // 10^(-34 / 20)
         constexpr float kLegatoMinLin = 0.0398107f; // 10^(-28 / 20)
         constexpr float kCrispMinLin = 0.3981072f;  // 10^(-8 / 20)
@@ -362,7 +427,7 @@ public:
                 } else {
                     // Stage 1: Smoothstep catch (~36..42ms) onto dark -8 dB velvet cushion -> locks beat P-center cleanly.
                     // Stage 2: Leisurely S-curve swell (~225..265ms) of remaining +8 dB -> lush non-harsh bloom after beat.
-                    const float catchSec = s.isTightOnset ? 0.036f : 0.042f;
+                    const float catchSec = s.isTightOnset ? s.catchSecTight : s.catchSecFresh;
                     const float cushionAmp = 0.36f + 0.04f * s.velT;
                     const float uCatch = std::clamp(s.elapsedSec / catchSec, 0.0f, 1.0f);
                     const float sCatch = uCatch * uCatch * (3.0f - 2.0f * uCatch);
@@ -383,8 +448,8 @@ public:
             float vibLfo = 0.0f;
             float vibShift = 0.0f;
             float targetVibDb = 0.0f;
-            if (s.allowVibrato && s.vibAgeSec > kVibDelaySec) {
-                const float rampU = std::clamp((s.vibAgeSec - kVibDelaySec) / kVibRampSec, 0.0f, 1.0f);
+            if (s.allowVibrato && s.vibAgeSec > s.vibDelaySec) {
+                const float rampU = std::clamp((s.vibAgeSec - s.vibDelaySec) / s.vibRampSec, 0.0f, 1.0f);
                 vibEnv = 0.5f * (1.0f - std::cos(kPi * rampU));
                 if (isReleasing) {
                     // Keep 78%..100% singing vibrato through the entire soft release / sustain tail!
@@ -395,7 +460,15 @@ public:
                 if (s.vibPhase >= kTwoPi) s.vibPhase -= kTwoPi;
                 vibLfo = std::sin(s.vibPhase);
                 vibShift = vibLfo * (s.maxDepthSemitones * vibEnv);
-                targetVibDb = 0.85f * vibEnv * vibLfo;
+                targetVibDb = s.vibAmDb * vibEnv * vibLfo;
+            }
+            float wanderShift = 0.0f;
+            if (s.wanderPitchSemis > 0.0f || s.wanderAmpDb > 0.0f) {
+                const float wEnv = std::clamp(s.vibAgeSec / 0.14f, 0.0f, 1.0f);
+                const float w1 = std::sin(kTwoPi * 1.13f * s.vibAgeSec + s.wanderPhase1);
+                const float w2 = std::sin(kTwoPi * 1.87f * s.vibAgeSec + s.wanderPhase2);
+                wanderShift = wEnv * s.wanderPitchSemis * (0.62f * w1 + 0.38f * w2);
+                targetVibDb += wEnv * s.wanderAmpDb * (0.65f * w2 + 0.35f * w1);
             }
             if (std::fabs(targetVibDb - s.appliedVibDb) > 1e-5f) {
                 v->noteGainDB += (targetVibDb - s.appliedVibDb);
@@ -404,7 +477,7 @@ public:
 
             float glideShift = 0.0f;
             if (std::fabs(s.glideStartSemitones) > 0.001f) {
-                const float glideDurSec = s.isTightOnset ? 0.075f : 0.092f;
+                const float glideDurSec = s.isTightOnset ? s.glideDurTight : s.glideDurLegato;
                 if (s.vibAgeSec < glideDurSec) {
                     const float ug = std::clamp(s.vibAgeSec / glideDurSec, 0.0f, 1.0f);
                     glideShift = s.glideStartSemitones * (0.5f * (1.0f + std::cos(kPi * ug)));
@@ -418,24 +491,24 @@ public:
                 const float tuning = tsf_channel_get_tuning(f, v->playingChannel);
                 channelBaseShift = (pw == 8192) ? tuning : (((pw / 16383.0f) * pr * 2.0f) - pr + tuning);
             }
-            tsf_voice_calcpitchratio(v, channelBaseShift + s.detuneSemitones + glideShift + vibShift, sr);
+            tsf_voice_calcpitchratio(v, channelBaseShift + s.detuneSemitones + wanderShift + glideShift + vibShift, sr);
 
             // 3. Dark lagged S-curve warmth lowpass filter + vibrato resonance shimmer (sustain & release)
             float fc = s.currentCutoffHz;
             if (isReleasing) {
                 const float relScale = 0.45f + 0.55f * std::sqrt(std::clamp(v->ampenv.level, 0.0f, 1.0f));
-                fc = std::max(1180.0f, s.releaseStartCutoffHz * relScale);
+                fc = std::max(s.releaseMinFcHz, s.releaseStartCutoffHz * relScale);
             } else {
                 const float filterRiseSec = s.isCrispBow
                     ? 0.048f
-                    : std::max(0.300f, s.attackSec * 1.28f);
+                    : std::max(s.filterRiseMinSec, s.attackSec * 1.28f);
                 const float uFilt = std::clamp(s.elapsedSec / filterRiseSec, 0.0f, 1.0f);
                 const float smFilt = uFilt * uFilt * (3.0f - 2.0f * uFilt);
                 fc = s.startCutoffHz + (s.peakCutoffHz - s.startCutoffHz) * smFilt;
             }
             s.currentCutoffHz = fc;
             const float modulatedFc = (vibEnv > 0.001f)
-                ? (fc * (1.0f + 0.085f * vibLfo * vibEnv))
+                ? (fc * (1.0f + s.vibFilterDepth * vibLfo * vibEnv))
                 : fc;
             tsf_voice_lowpass_setup(&v->lowpass, std::clamp(modulatedFc / sr, 0.02f, 0.485f));
         }
@@ -469,6 +542,20 @@ private:
         float vibPhase = 0.0f;
         float vibRateHz = 5.2f;
         float maxDepthSemitones = 0.23f;
+        float vibDelaySec = 0.155f;
+        float vibRampSec = 0.205f;
+        float vibAmDb = 0.85f;
+        float vibFilterDepth = 0.085f;
+        float glideDurTight = 0.075f;
+        float glideDurLegato = 0.092f;
+        float wanderPitchSemis = 0.0f;
+        float wanderAmpDb = 0.0f;
+        float wanderPhase1 = 0.0f;
+        float wanderPhase2 = 0.0f;
+        float releaseMinFcHz = 1180.0f;
+        float catchSecTight = 0.036f;
+        float catchSecFresh = 0.042f;
+        float filterRiseMinSec = 0.300f;
     };
 
     std::vector<VoiceModSlot> slots_;
@@ -557,7 +644,8 @@ void releaseChannelKeyWithCustomSustain(
     bool isStrings = false,
     float stringsSoftReleaseSec = 1.45f,
     StringsVoiceModTracker* modTracker = nullptr,
-    bool quickDamp = false
+    bool quickDamp = false,
+    ExpressiveMode expressiveMode = ExpressiveMode::STRINGS
 ) {
     if (!f || !f->voices) return;
     struct tsf_voice *v = f->voices, *vEnd = v + f->voiceNum;
@@ -575,7 +663,7 @@ void releaseChannelKeyWithCustomSustain(
     if (!vMatchFirst) return;
 
     const float clampedSustainSec = isStrings
-        ? resolveStringsReleaseSec(true, sustainDurationSec)
+        ? resolveExpressiveReleaseSec(expressiveMode, true, sustainDurationSec)
         : std::clamp(sustainDurationSec, 0.020f, 15.0f);
     for (v = vMatchFirst; v <= vMatchLast; ++v) {
         if (v != vMatchFirst && v != vMatchLast &&
@@ -710,11 +798,12 @@ void dampChannelVoicesQuick(
 void enforceStringsChannelPolyphonyCap(
     tsf* f,
     int channel,
-    StringsVoiceModTracker* modTracker = nullptr
+    StringsVoiceModTracker* modTracker = nullptr,
+    ExpressiveMode mode = ExpressiveMode::STRINGS
 ) {
     if (!f || !f->voices) return;
-    constexpr int kMaxStringsActiveVoices = 24;    // 12 stereo notes per channel
-    constexpr int kMaxStringsReleasingVoices = 12; // 6 stereo release tails per channel
+    const int kMaxStringsActiveVoices = (mode == ExpressiveMode::CHOIR) ? 44 : 24;
+    const int kMaxStringsReleasingVoices = (mode == ExpressiveMode::CHOIR) ? 22 : 12;
     const float fastTailSec = 0.085f;
     const int fastTailSamples = std::max(64, static_cast<int>(fastTailSec * f->outSampleRate));
 
@@ -832,7 +921,8 @@ std::vector<ScheduledSeqNote> buildShapedSynthSequence(
         if (notes.empty()) continue;
 
         const InstrumentFxProfile& prof = (s == 1) ? slot1Prof : slot0Prof;
-        if (!isStringsProfile(prof)) {
+        const ExpressiveMode exprMode = resolveExpressiveMode(prof);
+        if (exprMode == ExpressiveMode::NONE) {
             std::sort(notes.begin(), notes.end(), [](const ScheduledSeqNote& a, const ScheduledSeqNote& b) {
                 if (a.startFrame != b.startFrame) return a.startFrame < b.startFrame;
                 return a.midiNote < b.midiNote;
@@ -932,7 +1022,9 @@ std::vector<ScheduledSeqNote> buildShapedSynthSequence(
                     if ((nextEv.flags & (kSynthFlagCrispRelease | kSynthFlagCrispBowStart)) == 0 &&
                         nextEv.durationFrames >= std::llround(0.180 * sr) &&
                         std::abs(diff) >= 1 && std::abs(diff) <= 9) {
-                        const float mag = std::clamp(0.26f + 0.035f * static_cast<float>(std::abs(diff)), 0.28f, 0.48f);
+                        const float mag = (exprMode == ExpressiveMode::CHOIR)
+                            ? std::clamp(0.18f + 0.025f * static_cast<float>(std::abs(diff)), 0.20f, 0.38f)
+                            : std::clamp(0.26f + 0.035f * static_cast<float>(std::abs(diff)), 0.28f, 0.48f);
                         nextEv.glideFromSemitones = (diff > 0) ? -mag : mag;
                     }
                 }
@@ -1367,9 +1459,10 @@ static bool triggerExpressiveChannelNoteOn(
     float glideFromSemitones = 0.0f
 ) {
     if (!f) return false;
-    const bool isStrings = isStringsProfile(prof);
+    const ExpressiveMode exprMode = resolveExpressiveMode(prof);
+    const bool isStrings = (exprMode != ExpressiveMode::NONE);
     if (isStrings) {
-        enforceStringsChannelPolyphonyCap(f, channel, modTracker);
+        enforceStringsChannelPolyphonyCap(f, channel, modTracker, exprMode);
     }
 
     const float midiVel = std::clamp(rawVelocity, kMinSynthVelocity, 1.0f);
@@ -1480,8 +1573,29 @@ static bool triggerExpressiveChannelNoteOn(
         const float initialCurveDb = isCrispBow ? -8.0f : (isLegatoBow ? -28.0f : -34.0f);
 
         const float noteFreqHz = 440.0f * std::pow(2.0f, (static_cast<float>(key) - 69.0f) / 12.0f);
-        const float rawStartHz = std::clamp(std::max(1180.0f + 340.0f * velT, noteFreqHz * 1.92f), 1180.0f, 2400.0f);
-        const float peakCutoffHz = std::clamp(std::max(2250.0f + 950.0f * velT, noteFreqHz * 3.20f), 2250.0f, 3850.0f);
+        float rawStartHz = std::clamp(std::max(1180.0f + 340.0f * velT, noteFreqHz * 1.92f), 1180.0f, 2400.0f);
+        float peakCutoffHz = std::clamp(std::max(2250.0f + 950.0f * velT, noteFreqHz * 3.20f), 2250.0f, 3850.0f);
+        float modeGainOffsetDb = 1.65f;
+        if (exprMode == ExpressiveMode::CHOIR) {
+            if (isCrispBow) {
+                targetAttackSec = 0.045f;
+            } else if (isLegatoBow) {
+                targetAttackSec = isShortBow
+                    ? (0.125f - 0.018f * velT)
+                    : (isMediumBow ? (0.158f - 0.022f * velT) : (0.190f - 0.026f * velT));
+            } else if (isTightOnset) {
+                targetAttackSec = isShortBow
+                    ? (0.140f - 0.020f * velT)
+                    : (isMediumBow ? (0.185f - 0.026f * velT) : (0.228f - 0.032f * velT));
+            } else {
+                targetAttackSec = isShortBow
+                    ? (0.155f - 0.022f * velT)
+                    : (isMediumBow ? (0.205f - 0.028f * velT) : (0.258f - 0.036f * velT));
+            }
+            rawStartHz = std::clamp(std::max(1220.0f + 380.0f * velT, noteFreqHz * 2.10f), 1220.0f, 2400.0f);
+            peakCutoffHz = std::clamp(std::max(3600.0f + 1800.0f * velT, noteFreqHz * 4.60f), 3600.0f, 5800.0f);
+            modeGainOffsetDb = 0.0f;
+        }
         const float startCutoffHz = isCrispBow
             ? peakCutoffHz
             : (isLegatoBow ? (0.72f * rawStartHz + 0.28f * peakCutoffHz) : rawStartHz);
@@ -1528,7 +1642,7 @@ static bool triggerExpressiveChannelNoteOn(
                 v->lowpass.z2 = 0.0;
                 v->lowpass.active = TSF_TRUE;
                 tsf_voice_lowpass_setup(&v->lowpass, normStartFc);
-                v->noteGainDB += (extraDb + 1.65f + initialCurveDb);
+                v->noteGainDB += (extraDb + modeGainOffsetDb + initialCurveDb);
                 ++layerIdx;
             }
         }
@@ -1545,7 +1659,8 @@ static bool triggerExpressiveChannelNoteOn(
                 peakCutoffHz,
                 targetAttackSec,
                 initialCurveDb,
-                glideFromSemitones
+                glideFromSemitones,
+                exprMode
             );
         }
     }
@@ -1579,10 +1694,11 @@ static void releaseExpressiveSeqNote(
     const InstrumentFxProfile& prof,
     StringsVoiceModTracker* modTracker = nullptr
 ) {
-    const bool isStrings = isStringsProfile(prof);
+    const ExpressiveMode exprMode = resolveExpressiveMode(prof);
+    const bool isStrings = (exprMode != ExpressiveMode::NONE);
     bool targetSustainOn = isStrings ? true : prof.sustainPedal;
     float targetReleaseSec = isStrings
-        ? resolveStringsReleaseSec(prof.sustainPedal, prof.sustainDurationSec)
+        ? resolveExpressiveReleaseSec(exprMode, prof.sustainPedal, prof.sustainDurationSec)
         : (prof.sustainPedal ? prof.sustainDurationSec : 0.0f);
 
     if ((active.flags & kSynthFlagCrispRelease) != 0) {
@@ -1592,13 +1708,13 @@ static void releaseExpressiveSeqNote(
     } else if (isStrings && (active.flags & kSynthFlagStringsCrossfade) != 0) {
         targetSustainOn = true;
         targetReleaseSec = prof.sustainPedal
-            ? resolveStringsReleaseSec(true, prof.sustainDurationSec)
-            : 0.98f;
+            ? resolveExpressiveReleaseSec(exprMode, true, prof.sustainDurationSec)
+            : ((exprMode == ExpressiveMode::CHOIR) ? 0.92f : 0.98f);
     } else if ((active.flags & kSynthFlagPortatoRelease) != 0) {
         targetSustainOn = true;
         if (isStrings) {
             targetReleaseSec = prof.sustainPedal
-                ? std::min(resolveStringsReleaseSec(true, prof.sustainDurationSec), 1.45f)
+                ? std::min(resolveExpressiveReleaseSec(exprMode, true, prof.sustainDurationSec), 1.45f)
                 : 1.10f;
         } else {
             targetReleaseSec = prof.sustainPedal
@@ -1607,7 +1723,7 @@ static void releaseExpressiveSeqNote(
         }
     }
 
-    const float softFallback = isStrings ? resolveStringsReleaseSec(false, 0.0f) : 0.0f;
+    const float softFallback = isStrings ? resolveExpressiveReleaseSec(exprMode, false, 0.0f) : 0.0f;
     if (active.hasPlayIndex) {
         releaseChannelPlayIndex(
             f,
@@ -1631,7 +1747,8 @@ static void releaseExpressiveSeqNote(
             isStrings,
             targetReleaseSec > 0.0f ? targetReleaseSec : softFallback,
             modTracker,
-            /*quickDamp=*/false
+            /*quickDamp=*/false,
+            exprMode
         );
     }
 }
@@ -1793,7 +1910,7 @@ void RealtimeMelodySynthEngine::setSustainPedal(int slot, bool sustainOn, float 
         tsf_channel_set_sustain(impl_->synth, baseCh, 0);
         tsf_channel_set_sustain(impl_->synth, baseCh + 1, 0);
         if (!sustainOn) {
-            const bool isStrings = isStringsProfile(impl_->slotProfiles[idx]);
+            const bool isStrings = isExpressiveSustaining(impl_->slotProfiles[idx]);
             dampSustainingVoicesOnChannel(impl_->synth, baseCh, isStrings, &impl_->modTracker);
             dampSustainingVoicesOnChannel(impl_->synth, baseCh + 1, isStrings, &impl_->modTracker);
         }
@@ -1810,8 +1927,9 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
     impl_->ensureSynthInitialized(sampleRate_);
     if (impl_->synth) {
         const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
-        const bool isStrings = isStringsProfile(prof);
-        const float softRelSec = resolveStringsReleaseSec(false, 0.0f);
+        const ExpressiveMode exprMode = resolveExpressiveMode(prof);
+        const bool isStrings = (exprMode != ExpressiveMode::NONE);
+        const float softRelSec = resolveExpressiveReleaseSec(exprMode, false, 0.0f);
         releaseChannelKeyWithCustomSustain(
             impl_->synth,
             liveCh,
@@ -1821,7 +1939,8 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
             isStrings,
             isStrings ? 0.95f : softRelSec,
             &impl_->modTracker,
-            /*quickDamp=*/false
+            /*quickDamp=*/false,
+            exprMode
         );
 
         auto& held = impl_->liveHeldKeys[idx];
@@ -1850,7 +1969,9 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
                     const int prevKey = prevKeyHeld ? held.back() : impl_->lastLiveNote[idx];
                     const int diff = key - prevKey;
                     if (prevKey >= 0 && std::abs(diff) >= 1 && std::abs(diff) <= 9) {
-                        const float mag = std::clamp(0.24f + 0.035f * static_cast<float>(std::abs(diff)), 0.26f, 0.45f);
+                        const float mag = (exprMode == ExpressiveMode::CHOIR)
+                            ? std::clamp(0.18f + 0.025f * static_cast<float>(std::abs(diff)), 0.20f, 0.36f)
+                            : std::clamp(0.24f + 0.035f * static_cast<float>(std::abs(diff)), 0.26f, 0.45f);
                         liveGlideSemitones = (diff > 0) ? -mag : mag;
                     }
                 }
@@ -1886,7 +2007,8 @@ void RealtimeMelodySynthEngine::liveNoteOff(int slot, int midiNote) {
     impl_->lastLiveKeyOffFrame[idx] = impl_->renderedLiveFrames;
     if (impl_->synth) {
         const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
-        const bool isStrings = isStringsProfile(prof);
+        const ExpressiveMode exprMode = resolveExpressiveMode(prof);
+        const bool isStrings = (exprMode != ExpressiveMode::NONE);
         releaseChannelKeyWithCustomSustain(
             impl_->synth,
             liveCh,
@@ -1894,9 +2016,10 @@ void RealtimeMelodySynthEngine::liveNoteOff(int slot, int midiNote) {
             prof.sustainPedal,
             prof.sustainDurationSec,
             isStrings,
-            resolveStringsReleaseSec(false, 0.0f),
+            resolveExpressiveReleaseSec(exprMode, false, 0.0f),
             &impl_->modTracker,
-            /*quickDamp=*/false
+            /*quickDamp=*/false,
+            exprMode
         );
     }
 }
@@ -1906,7 +2029,7 @@ void RealtimeMelodySynthEngine::allNotesOff() {
     if (impl_->synth) {
         for (int ch = 0; ch < 4; ++ch) {
             const int slotIdx = (ch >= 2) ? 1 : 0;
-            if (isStringsProfile(impl_->slotProfiles[slotIdx])) {
+            if (isExpressiveSustaining(impl_->slotProfiles[slotIdx])) {
                 dampChannelVoicesQuick(impl_->synth, ch, 0.48f, &impl_->modTracker);
             } else {
                 tsf_channel_note_off_all(impl_->synth, ch);
@@ -2060,7 +2183,7 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
                     const int key = std::clamp(ev.midiNote, 0, 127);
                     const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
                     const InstrumentFxProfile& prof = impl_->slotProfiles[slotIdx];
-                    const bool isStrings = isStringsProfile(prof);
+                    const bool isStrings = isExpressiveSustaining(prof);
                     const int triggerFlags = canTriggerPreRolledCatchup
                         ? (ev.flags | kSynthFlagTightOnset)
                         : ev.flags;
@@ -2373,7 +2496,7 @@ bool renderMelodySequenceToWav(
                 const InstrumentFxProfile& prof = isSlot1 ? secondaryProfile : primaryProfile;
                 const int key = std::clamp(ev.midiNote, 0, 127);
                 const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
-                const bool isStrings = isStringsProfile(prof);
+                const bool isStrings = isExpressiveSustaining(prof);
                 if (!isStrings) {
                     releaseChannelKeyWithCustomSustain(
                         synth,

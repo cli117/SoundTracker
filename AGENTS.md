@@ -15,11 +15,11 @@
    - **UI 与音频框架**：Jetpack Compose（`compose-bom:2024.10.01` + Material3 + `material-icons-extended`）、Media3 `ExoPlayer 1.5.0`、WorkManager `2.10.0`。
    - **Native C++17 / NDK**：`NDK 27.2.12479018`、`CMake 3.22.1`、目标 ABI 仅 `arm64-v8a` 与 `armeabi-v7a`；核心三方库含预编译 `ONNX Runtime`、`Rubber Band v4.0.0`（静态库）、`libmp3lame`（静态库）、`signalsmith-linear`（FFT）、`TinySoundFont`（`tsf.h`）。
 3. **执行与交付铁律**：
-   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.3 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
+   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.7 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
    - **按指令决定是否安装真机与发布**：
      - 仅当用户要求安装到连接的手机/平板时执行 `adb install -r build/SoundTracker.apk`；若用户说明“只编译打包、不安装”，则只生成 `build/SoundTracker.apk`。
      - 未经用户明确要求，**不要擅自执行 `git commit`、`git push` 或 `./scripts/publish_release.sh` 发版**。
-   - **大文件导航规范**：核心源码体量较大（`MelodyStudioScreen.kt` ~10k 行、`StudioViewModel.kt` ~6.9k 行、`StaffScoreEngraver.kt` ~5.8k 行、`StudioScreen.kt` ~5.2k 行、`ArrangerScreen.kt` ~3.8k 行、`melody_synth.cpp` ~2.5k 行），修改前应优先用 `rg` 精准定位行号再分段读取，避免盲目整文件通读。
+   - **大文件导航规范**：核心源码体量较大（`MelodyStudioScreen.kt` ~11k 行、`StudioViewModel.kt` ~7.1k 行、`StaffScoreEngraver.kt` ~5.9k 行、`StudioScreen.kt` ~5.2k 行、`ArrangerScreen.kt` ~3.8k 行、`melody_synth.cpp` ~2.6k 行、`JianpuScoreEngraver.kt` ~1.9k 行、`JianpuNotationModel.kt` ~1.0k 行），修改前应优先用 `rg` 精准定位行号再分段读取，避免盲目整文件通读。
 
 ---
 
@@ -52,16 +52,19 @@
 ### 3. 乐器打谱与五线谱工坊（`melody/` + `ui/MelodyStudioScreen.kt` + `cpp/melody_synth.cpp`）
 - `melody/MelodyModels.kt`：
   - 统一高精度符号时间轴：`TICKS_PER_BEAT = 240`（四分音符），`TICKS_PER_STEP = 60`（十六分音符）。
-  - 核心数据结构：`StudioInstrument`（11 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯；其中指弹贝斯单谱表使用实音低音谱号 `Bass Clef` 并默认路由至下行谱表）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号）、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
+  - 核心数据结构：`StudioInstrument`（12 种精选采样乐器：三角钢琴、温暖电钢、民谣吉他、指弹贝斯、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯，以及人声合唱·啊 `0:52`；其中指弹贝斯单谱表使用实音低音谱号 `Bass Clef` 并默认路由至下行谱表）、`TimeSignature`（任意拍号）、`SwingPreset`、`TupletPreset`（二/三/五/六/七连音）、`StaffPart`（`TREBLE` 上行高音 / `BASS` 下行低音）、`DualKeyboardStaffRouting`、`MelodyScoreNote`（含显式谱表归属 `targetStaff`、连音元数据、圆滑线组 `slurGroupId`、奏法/重音/延长号、可选逐音音量覆盖 `volumeScale: Float?`）、`VoiceBalanceRole` / `VoiceBalancePreset` / `ResolvedNoteVoiceVolume`（全局 `upperVoiceVolume` / `lowerVoiceVolume`，`0%~150%`）、`resolveTieExtendTargets`、`MelodySnapshot`（Undo/Redo 快照）与 `MelodyStudioUiState`。
 - `melody/MelodyKeySignature.kt`：完整五度圈大小调（`-7♭ ~ 0 ~ +7♯`）、中途转调事件 `ScoreKeySignatureEvent`，以及小节内临时升降还原号（`♯ / ♭ / ♮`）推导状态机。
 - `melody/MelodyChords.kt`：谱表上方字母和弦标记 `ScoreChordSymbol`、跟随当前生效调号（含中途转调）的顺阶三和弦/顺阶七和弦智能推荐器、通用字母和弦文本解析器（`parseChordSymbol`，支持升降根音、大小七/属七/减七/半减七/挂留/加九/扩展音与 `/Bass` 斜杠转位）及温暖伴奏声部排布器（支持自动适配高音/低音乐器路由）。
-- `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `MelodyExpressionCompiler`**（将谱面音符、连线滑音/柔弓/颤音表现力参数、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听与离线 WAV 导出）。
+- `melody/MelodyExpressions.kt`：段落力度（`pp~ff`/`sfz`/`fp`）、渐强渐弱发夹线（`cresc.`/`dim.`）、奏法（跳音/顿音/保持音/半连音/圆滑线 Legato/延长记号 `𝄐`）、速度术语及变速曲线（`rit.`/`accel.`/`a tempo`），以及**统一音频事件编译器 `ScoreExpressionCompiler`**（将谱面音符、连线滑音/柔弓/颤音表现力参数、高/低声部音量平衡与逐音覆盖 `resolveNoteVoiceVolumes` + `NoteSynthFlags.SUPPRESS_VELOCITY_CRISP`、表情变速与上方和弦伴奏统一编译为采样帧级时间表，同时驱动实时试听、重叠音组预览 `buildVoiceGroupPreviewEvents` 与离线 WAV 导出）。
 - `melody/StaffScoreEngraver.kt`：
   - 三端同源五线谱排版与渲染引擎：支持**整页多行纵向滚动谱（`PAGE_SCROLL`）**、**单行横向卷轴谱（`SINGLE_STRIP`）**以及 **A4 印刷级纯矢量 PDF（`exportScoreToPdfFile`）**。
-  - 支持可选双行钢琴大谱表（`Grand Staff`，含行首古典花括号联谱号 `{`）与单行低音谱表（指弹贝斯）、上下行独立补齐休止符与符干方向、单点空白智能拍位四舍五入吸附与可拖拽红虚线水滴游标（`mapPageTouchToTickAndStaff` / `mapTouchToTickAndStaff` + 实时拍位气泡 + `◀ [小节:拍] ▶` 步进微调胶囊），以及多层记号垂直防碰撞排版。
+  - 支持可选双行钢琴大谱表（`Grand Staff`，含行首古典花括号联谱号 `{`）与单行低音谱表（指弹贝斯）、上下行独立补齐休止符与符干方向、跨行行首 `tiedFromPrev` 接入延音弧线（整页谱与矢量 PDF 共享，单行谱不重复绘制）、单点空白智能拍位四舍五入吸附与可拖拽红虚线水滴游标（`mapPageTouchToTickAndStaff` / `mapTouchToTickAndStaff` + 实时拍位气泡 + `◀ [小节:拍] ▶` 步进微调胶囊），以及多层记号垂直防碰撞排版；交互屏幕五线谱对静音音符淡化并对手动音量覆盖显示微点，导出 PDF 保持纯净。
+- `melody/JianpuNotationModel.kt` & `melody/JianpuScoreEngraver.kt`：
+  - 可选**首调唱名法**（小调采用关系大调首调、以 `6` 为主音）A4 竖版纯矢量简谱 PDF 排版与导出引擎（`ScorePdfNotation`、`JianpuNotationBuilder`、`JianpuScoreEngraver.exportScoreToPdfFile`，文件名自动追加 `_简谱.pdf`，导出弹窗默认关闭「导出简谱乐谱」复选框以维持五线谱默认导出）。
+  - 覆盖全部 15 个五度圈大小调与中途转调、同小节临时升降还原号、增减时线与休止符展开、高低音点分层、同拍和弦叠排与重叠琶音规整、单/双行钢琴大谱表 `{`、连音/延音线/圆滑线、和弦/速度/力度记号及密集小节自动断行；`JianpuNotationModel.kt` 保持纯 Kotlin 以便 JVM 单测直接覆盖。
 - `melody/MelodyProjectRepository.kt`：版本化 `.stscore.json` 本地多项目存档管理、跨设备导入导出，以及防杀进程丢数据的实时防抖自动保存草稿（`__autosave_draft__`）。
 - `melody/KeyboardLayoutPreferences.kt`：通过 `SharedPreferences` 按 `(手机/平板 × 横竖屏 × 单/双排键盘)` 组合键独立持久化键盘高度、宽度占比、琴键宽度、八度滚动位置与双排折叠状态，以及防误触配置。
-- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐柔弓起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
+- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐与人声合唱的 `ExpressiveMode` 柔起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
 
 ### 4. 多轨切片与混剪工作台（`arranger/` + `ui/ArrangerScreen.kt` + `cpp/multi_track_mixer.cpp`）
 - `arranger/ArrangerModels.kt`：支持 1~10 条弹性音轨、双指缩放时间轴（`6 ~ 120 dp/s`）、中心指针分割、左右裁剪把手、跨轨拖拽磁吸、单段音量、`30` 步撤销重做，以及**可调余弦淡入/淡出系统**（默认 `2.0s`，支持单边最长达到片段完整时长、重叠淡化按比例归一化、`0.1s` 步进与动态滑块上限；底部检查器拆分为 `裁剪/位置`、`音量`、`淡入淡出` 独立子页签与精细弹窗，波形区同步绘制余弦衰减曲线）。
@@ -101,10 +104,10 @@ export ANDROID_HOME="/Users/bytedance/Library/Android/sdk"
 ./gradlew testDebugUnitTest
 ```
 
-- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `261 MB`）。
+- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `262 MB`）。
 - **签名说明**：`app/build.gradle.kts` 中 `release` 构建显式配置了 `signingConfig = signingConfigs.getByName("debug")`，既支持 `adb install -r` 直接覆盖安装，也保证本地安装与 OTA 差分更新包签名严格一致，**请勿擅自修改签名配置**。
 - **单元测试体系与约束**：
-  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/StringsExpressionCompileTest.kt`。
+  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`（共 9 个测试类）：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/JianpuScoreEngraverTest.kt`、`melody/StringsExpressionCompileTest.kt`、`melody/TieExtensionAndEngravingTest.kt`、`melody/VocalInstrumentsIntegrationTest.kt`、`melody/VoiceVolumeBalanceTest.kt`。
   - `app/build.gradle.kts` **仅引入纯 `junit:junit:4.13.2`（无 Robolectric / Mockito）**，因此单测中调用 `org.json.JSONObject`、`android.net.Uri` 或 `android.content.Context` 会抛出 `Method ... not mocked`。新增核心算法（淡化、编排、指纹、表达式编译、调号/和弦推导等）应保持纯 Kotlin 无 Android 依赖，以便直接纳入 `testDebugUnitTest`。
 
 ### 2. 真机 / 平板连接与调试命令（仅在用户要求安装或调试时执行）
@@ -126,7 +129,7 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 ```
 
 ### 3. GitHub Release 增量差分发版流程（仅在用户明确要求 release 时执行）
-1. 在 `app/build.gradle.kts` 中递增 `versionCode`（如 `116 -> 117`）与 `versionName`（如 `"1.1.6" -> "1.1.7"`）。
+1. 在 `app/build.gradle.kts` 中递增 `versionCode`（如 `120 -> 121`）与 `versionName`（如 `"1.2.0" -> "1.2.1"`）。
 2. 提交并推送代码到 `main` 分支（确保 APK 内嵌的 VCS commit SHA 与 Release 指向一致）。
 3. 执行一键发版脚本（可传自定义 Release Notes 参数）：
    ```bash
@@ -149,7 +152,7 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 3. **乐器打谱模块「四端同源 · 全链路闭环」规范**：
    凡在「乐器打谱」模块新增或修改任何记谱特性，**必须一次性打通以下 5 个环节**：
    1. **屏幕五线谱渲染与点按交互**：`StaffScoreEngraver` 的 `PAGE_SCROLL`（整页谱）与 `SINGLE_STRIP`（单行谱）均正确绘制并生成 `StaffHitTarget` 支持点选修改/删除；
-   2. **矢量 PDF 导出**：`StaffScoreEngraver.exportScoreToPdfFile` 同步矢量绘制（含跨行断开续画、行首调号与提示调号）；
+   2. **矢量 PDF 导出**：`StaffScoreEngraver.exportScoreToPdfFile` 与（若涉及记谱/排版）`JianpuScoreEngraver.exportScoreToPdfFile` 同步矢量绘制（含跨行断开续画、行首接入延音弧线、行首调号与提示调号；不输出仅用于屏幕交互的辅助提示）；
    3. **真实音频生效（音画一致）**：接入 `MelodyExpressionCompiler`，确保实时试听（含任意位置 Seek 跳转）与「生成音轨」离线导出 `.wav` 听感完全一致；
    4. **Undo / Redo 支持**：编辑前调用 `pushMelodyUndoSnapshot()`，并将新增状态纳入 `MelodySnapshot`、`captureCurrentSnapshot` 与 `applySnapshotToState`；
    5. **版本化存档与实时自动保存**：在 `MelodyProjectRepository.kt` 中做好 JSON 序列化、向后兼容反序列化（`opt*` 默认值兜底），并将字段加入 `computeContentFingerprint` 以触发自动保存。
@@ -163,7 +166,7 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 ## 五、历史已踩过的坑与防回归清单（必读）
 
 1. **【延音踏板坑】管弦/持续音色开启延音后声音无限挂死（Forever Sustain） & 切乐器重置延音**：
-   - **根因**：SF2 中温暖弦乐、长笛、萨克斯、温暖电钢等音色含有无限采样循环点（Loop），不同于钢琴/吉他/竖琴/八音盒/马林巴的自然衰减包络；若松键后不主动调度释放，声音会永远不消失。
+   - **根因**：SF2 中温暖弦乐、人声合唱、长笛、萨克斯、温暖电钢等音色含有无限采样循环点（Loop），不同于钢琴/吉他/竖琴/八音盒/马林巴的自然衰减包络；若松键后不主动调度释放，声音会永远不消失。
    - **防回归**：`melody_synth.cpp` 在延音开启时必须严格按该键盘槽的 `sustainDurationSec`（支持 `0.030s ~ 10.000s` 自定义文本输入）到期后平滑释放包络；此外，**切换乐器音色时绝不可重置 `sustainPedal` 开关状态**。
 2. **【看谱与试听效率坑】单行长条难以全局查错 & 试听只能从第 1 小节重头播**：
    - **防回归**：
@@ -176,7 +179,7 @@ ADB="$ANDROID_HOME/platform-tools/adb"
      - 谱面是否渲染高低音大谱表（含花括号联谱号 `{`）**唯一取决于 `melody.grandStaffEnabled`**（即使当前没有任何低音音符，开启后也必须完整渲染上下两行五线谱；仅在读取无该字段的旧版存档且含低音音符时自动兼容开启）。
      - 开启双行模式后，音符与休止符画在哪一行由 `note.resolvedStaffPart(true)` 显式决定；步进覆盖、同拍叠音、退格删除、同音延音连线（Tie）与异音圆滑线（Slur）**必须按 `StaffPart`（上行 `TREBLE` / 下行 `BASS`）严格隔离**，先写完上行再点回前面小节写下行时绝不可顶掉或切断上行旋律。
 5. **【Compose 谱面缓存不刷新坑】`InteractiveStaffScoreCanvas` 的 `remember` Key 遗漏**：
-   - **防回归**：`MelodyStudioScreen.kt` 中计算整页谱排版的 `pageLayout = remember(...)` 必须完整列出所有影响谱面几何的字段（`grandStaffEnabled`, `timeSignature`, `totalBars`, `notes`, `chordSymbols`, `showChordSymbols`, `dynamicMarks`, `hairpins`, `tempoEvents`, `keySignatureEvents`）。后续若新增任何谱面元素，务必加入该 `remember` 依赖列表。
+   - **防回归**：`MelodyStudioScreen.kt` 中计算整页谱排版的 `pageLayout = remember(...)` 必须完整列出所有影响谱面几何的字段（`grandStaffEnabled`, `singleStaffUsesBassClef`, `timeSignature`, `totalBars`, `notes`, `chordSymbols`, `showChordSymbols`, `dynamicMarks`, `hairpins`, `tempoEvents`, `keySignatureEvents`）。后续若新增任何谱面元素，务必加入该 `remember` 依赖列表。
 6. **【五线谱多层记号重叠坑】和弦标记、速度记号、圆滑线、变调框互相打架**：
    - **防回归**：`StaffScoreEngraver.kt` 上方区域必须维持严格的自下而上垂直分层避让：五线谱顶线与高加线音符 → 跳音/重音/连音括号/圆滑线弧顶/延长号 `𝄐` → 小节号与中途变调胶囊 → **谱表上方字母和弦标记（`renderSystemChordSymbols`）** → **速度术语与变速标记（`renderSystemTempoEvents`，根据和弦层占高动态上移 `extraTopClearanceY`）**；下方区域则为低加线音符/圆滑线 → 力度记号（`pp~ff`）与渐强渐弱发夹线。
 7. **【音符工具栏宽度与主界面防堆砌坑】步进时值按钮禁止堆砌冗余汉字 & 低频设置统一进二级面板**：
@@ -185,9 +188,13 @@ ADB="$ANDROID_HOME/platform-tools/adb"
      - 乐器打谱主界面保持「单行统一顶栏 + 五线谱画布 + 拇指控制坞 + 极简琴键顶条」四层清爽结构；低频设置（谱面视图切换、大谱表开关、和弦显示/发声开关、混响、延音秒数、Swing、循环、双排键盘与路由、键宽重置、防误触、示例曲与清空）统一收纳在顶栏 `⚙️ 设置`（`MelodyStudioSettingsDialog`）二级面板中，后续新增低频偏好项也应优先放入该面板而非平铺到主界面。
 8. **【自然衰减乐器 `noteOff` 失效与空拍嗡嗡拖尾坑】`isVoiceReleasable` 误杀打击/弹拨乐器 & 纯正弦尾音合唱拍频**：
    - **根因**：`GeneralUser GS` 中钢琴、电钢、钢片琴、贝斯、吉他、竖琴、八音盒、马林巴的 SF2 `sustainVolEnv` 天生为 `960~1000`（`ampenv.sustain <= 0.0001f`），起音即进入 `TSF_SEGMENT_DECAY`。若 `isVoiceReleasable()` 盲目排除 `segment == DECAY && sustain <= 0.0001f`，会导致松键、空拍休止符与跳音（Staccato）的 `noteOff` 全部失效，长循环采样（如钢片琴 5~8.8s 纯正弦尾音）持续叠音嗡嗡作响；此外纯正弦钟声叠加 LFO 合唱也会产生低频拍频。
-   - **防回归**：`melody_synth.cpp` 中的 `isVoiceReleasable()` 必须仅对原始持续音区（`v->region->ampenv.sustain > 0.01f`，如弦乐/长笛/萨克斯）才将 `DECAY + sustain<=0.0001f` 视为已释放；新增类似钢片琴的打击乐 SF2 Preset 时，必须在 `prepareLoadedSoundFontPresets` 校准合理的自然衰减与毛毡制音释放时长，并避免给纯钟声/木琴类音色叠加 LFO 合唱。
+   - **防回归**：`melody_synth.cpp` 中的 `isVoiceReleasable()` 必须仅对原始持续音区（`v->region->ampenv.sustain > 0.01f`，如弦乐/人声合唱/长笛/萨克斯）才将 `DECAY + sustain<=0.0001f` 视为已释放；新增类似钢片琴的打击乐 SF2 Preset 时，必须在 `prepareLoadedSoundFontPresets` 校准合理的自然衰减与毛毡制音释放时长，并避免给纯钟声/木琴类音色叠加 LFO 合唱。
 9. **【多轨多工程自动保存与缓存自愈坑】跨工程撤销串改 & 播放刷新循环写盘 & 非 WAV 缓存丢失**：
    - **防回归**：
      - 切换、新建或删除当前多轨工程前必须先同步执行 `flushArrangerAutoSaveImmediate()` 再清空 `arrangerUndoStack` / `arrangerRedoStack`，避免在新工程误触撤销把旧工程切片覆盖写入；
      - `ArrangerProjectRepository.computeContentFingerprint` 必须排除 `isPlaying`、`playheadMs`、`canUndo`、`canRedo`、`lastAutoSavedAtMs`、`savedProjects`、`autoSaveDraftSummary`，防止 `40fps` 播放刷新或保存后列表刷新引发递归写盘；
      - 非 WAV 音频送入多轨的解码 WAV 必须落在持久目录 `filesDir/arranger_pcm_cache/`（严禁放回冷启动会清空的 `cacheDir/workspace_tmp/`），读取或恢复工程时若缓存缺失且源音轨仍在，需保留切片预览并在后台自动重建。
+10. **【延音连线误选前一音符 & 跨行行首缺弧线坑】**：
+    - **防回归**：点击「延音连线⌒」时 `resolveTieExtendTargets` 必须优先延长当前选中的单个音符（再推进光标至其新末尾），避免在点选音符或「同拍叠音:开」模式下光标停在起点时误延结束在光标处的前一拍音符；无选中音符时再按光标末尾匹配整组叠音。整页谱与矢量 PDF 遇到跨行行首 `tiedFromPrev` 续延音符时，必须在左侧补画接入延音弧线并避让谱号、调号与跨行提示升降号（单行横滚谱不重复绘制）。
+11. **【声部音量平衡误触脆起音 & PDF 误印提示坑】**：
+    - **防回归**：`upperVoiceVolume` / `lowerVoiceVolume` 与单音 `volumeScale` 必须在 `pp~ff` 动态与重音计算之后乘算；当声部放大 `>100%` 且原始力度未达重音阈值时，必须附带 `NoteSynthFlags.SUPPRESS_VELOCITY_CRISP`（C++ `kSynthFlagSuppressVelCrisp`），防止弦乐/合唱等误触发突强脆起音。静音音符浅灰淡化与手动覆盖暖色微点**仅绘制在交互屏幕五线谱**，导出五线谱或简谱 PDF 时严禁带入；新增声部音量字段需保持纳入 `MelodySnapshot` 与 `MelodyProjectRepository`（含向后兼容 `opt*` 与指纹计算）。

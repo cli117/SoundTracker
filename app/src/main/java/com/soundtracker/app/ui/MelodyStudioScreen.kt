@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Piano
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -204,6 +205,9 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private fun StudioInstrument.selectorIcon() =
+    if (isChoir) Icons.Rounded.Groups else Icons.Rounded.Piano
 
 @Composable
 fun MelodyStudioScreen(
@@ -3334,7 +3338,7 @@ private fun MelodyUnifiedTopBar(
                                 modifier = Modifier.padding(start = if (compact) 6.dp else 8.dp, end = 3.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Piano,
+                                    imageVector = melody.instrument.selectorIcon(),
                                     contentDescription = null,
                                     tint = CyanPrimary,
                                     modifier = Modifier.size(12.dp)
@@ -3362,8 +3366,25 @@ private fun MelodyUnifiedTopBar(
                             containerColor = StudioSurface
                         ) {
                             StudioInstrument.entries.forEach { inst ->
+                                if (inst.isChoir) {
+                                    HorizontalDivider(
+                                        color = StudioBorder,
+                                        thickness = 0.8.dp,
+                                        modifier = Modifier.padding(vertical = 2.dp)
+                                    )
+                                }
                                 val selected = inst == melody.instrument
                                 DropdownMenuItem(
+                                    leadingIcon = if (inst.isChoir) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Groups,
+                                                contentDescription = null,
+                                                tint = if (selected) CyanPrimary else TextSecondary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    } else null,
                                     text = {
                                         Text(
                                             text = inst.displayName,
@@ -5293,7 +5314,7 @@ private fun IndependentKeyboardDeck(
                                     modifier = Modifier.padding(start = 6.dp, end = 2.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Piano,
+                                        imageVector = instrument.selectorIcon(),
                                         contentDescription = null,
                                         tint = accentColor,
                                         modifier = Modifier.size(11.dp)
@@ -5321,13 +5342,31 @@ private fun IndependentKeyboardDeck(
                                 containerColor = StudioSurface
                             ) {
                                 StudioInstrument.entries.forEach { opt ->
+                                    if (opt.isChoir) {
+                                        HorizontalDivider(
+                                            color = StudioBorder,
+                                            thickness = 0.8.dp,
+                                            modifier = Modifier.padding(vertical = 2.dp)
+                                        )
+                                    }
+                                    val selected = opt == instrument
                                     DropdownMenuItem(
+                                        leadingIcon = if (opt.isChoir) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Groups,
+                                                    contentDescription = null,
+                                                    tint = if (selected) accentColor else TextSecondary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        } else null,
                                         text = {
                                             Text(
                                                 text = opt.displayName,
                                                 fontSize = 12.sp,
-                                                fontWeight = if (opt == instrument) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (opt == instrument) accentColor else TextPrimary
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) accentColor else TextPrimary
                                             )
                                         },
                                         onClick = {
