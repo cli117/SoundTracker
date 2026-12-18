@@ -171,4 +171,45 @@ class TieExtensionAndEngravingTest {
         )
         assertNull(leftSpan)
     }
+
+    @Test
+    fun outgoingInBarShortTieDoesNotOvershootTargetNotehead() {
+        val s = 11f
+        val headRx = s * 0.62f
+        val headX = 200f
+
+        // Tight 16th-note in-bar tie (`13.5px` spacing): stays within target notehead rather than forcing 1.4*s
+        val nextTightX = headX + 13.5f
+        val (tx1, tx2) = StaffScoreEngraver.computeOutgoingTieSpan(
+            headX = headX,
+            nextX = nextTightX,
+            headRx = headRx,
+            lineSpacing = s,
+            isCrossBarTie = false
+        )
+        assertTrue(tx2 > tx1 + 2.5f)
+        assertTrue(tx2 <= nextTightX + headRx * 0.15f + 0.001f)
+
+        // Normal 8th-note or longer in-bar tie connects outer edges cleanly
+        val nextWideX = headX + 32f
+        val (wx1, wx2) = StaffScoreEngraver.computeOutgoingTieSpan(
+            headX = headX,
+            nextX = nextWideX,
+            headRx = headRx,
+            lineSpacing = s,
+            isCrossBarTie = false
+        )
+        assertEquals(headX + headRx * 0.85f, wx1, 0.01f)
+        assertEquals(nextWideX - headRx * 0.7f, wx2, 0.01f)
+
+        // Cross-bar tie preserves minimum 1.4*s visible outgoing arc length
+        val (cx1, cx2) = StaffScoreEngraver.computeOutgoingTieSpan(
+            headX = headX,
+            nextX = headX + 13.5f,
+            headRx = headRx,
+            lineSpacing = s,
+            isCrossBarTie = true
+        )
+        assertTrue(cx2 - cx1 >= s * 1.4f - 0.01f)
+    }
 }

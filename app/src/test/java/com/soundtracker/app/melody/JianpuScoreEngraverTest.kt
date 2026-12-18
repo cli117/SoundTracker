@@ -273,14 +273,19 @@ class JianpuScoreEngraverTest {
             }
         }
 
-        // Bar 0 bass arpeggio (C3 0..480, G3 120..480, C4 240..600) clipped cleanly to 8th, 8th, dotted quarter, 8th rest, quarter rest
+        // Bar 0 bass arpeggio (C3 0..480, G3 120..480, C4 240..600):
+        // clipped to 8th, 8th, then C4 across Beat 3 splits cleanly as quarter ⌒ 8th, followed by 8th rest + quarter rest
         val b0Bass = doc.measures[0].bass!!.items
-        assertEquals(5, b0Bass.size)
-        assertEquals(listOf(120, 120, 360, 120, 240), b0Bass.map { it.durTicks })
+        assertEquals(6, b0Bass.size)
+        assertEquals(listOf(120, 120, 240, 120, 120, 240), b0Bass.map { it.durTicks })
         assertTrue(b0Bass[0] is JianpuItem.Chord && b0Bass[0].underlineCount == 1)
         assertTrue(b0Bass[1] is JianpuItem.Chord && b0Bass[1].underlineCount == 1)
-        assertTrue(b0Bass[2] is JianpuItem.Chord && (b0Bass[2] as JianpuItem.Chord).isDotted)
-        assertTrue(b0Bass[3] is JianpuItem.Rest && b0Bass[4] is JianpuItem.Rest)
+        val c4Beat2 = b0Bass[2] as JianpuItem.Chord
+        val c4Beat3 = b0Bass[3] as JianpuItem.Chord
+        assertTrue(c4Beat2.notes.single().tiedToNext && !c4Beat2.notes.single().tiedFromPrev)
+        assertTrue(c4Beat3.notes.single().tiedFromPrev && !c4Beat3.notes.single().tiedToNext)
+        assertEquals(1, c4Beat3.underlineCount)
+        assertTrue(b0Bass[4] is JianpuItem.Rest && b0Bass[5] is JianpuItem.Rest)
 
         // Bar 3 treble preserves the 8th-note triplet group & final fermata chord [E4, C5]
         val b3Treble = doc.measures[3].treble
@@ -375,5 +380,48 @@ class JianpuScoreEngraverTest {
         val gapRests = restDoc.measures[0].treble.items.filterIsInstance<JianpuItem.Rest>()
             .filter { it.tickInBar in 120 until 300 }
         assertEquals(listOf(120, 60), gapRests.map { it.durTicks })
+    }
+
+    @Test
+    fun jianpuSplitsOffBeatTiedNotesByMetricalHierarchy() {
+        // Bar 0: D4 dotted quarter (0..360) + C4 eighth tied to half (360..960) -> 2· 1_ ⌒ 1 -
+        // Bar 1: C4 starting at Beat 2 lasting 2.5 beats (240..840) -> 0 1 ⌒ 1· 0_
+        val doc = JianpuNotationBuilder.buildScore(
+            MelodyStudioUiState(
+                totalBars = 2,
+                timeSignature = TimeSignature.FOUR_FOUR,
+                notes = listOf(
+                    note("d4", 62, 0, 360),
+                    note("c4_offbeat", 60, 360, 600),
+                    note("c4_beat2", 60, 960 + 240, 600)
+                )
+            )
+        )
+
+        val b0 = doc.measures[0].treble.items
+        assertEquals(4, b0.size) // 2· (360), 1_ (120), 1 (240), - (240)
+        val c4Eighth = b0[1] as JianpuItem.Chord
+        val c4Half = b0[2] as JianpuItem.Chord
+        val c4Dash = b0[3] as JianpuItem.Dash
+        assertEquals(360, c4Eighth.tickInBar)
+        assertEquals(120, c4Eighth.durTicks)
+        assertEquals(1, c4Eighth.underlineCount)
+        assertTrue(c4Eighth.notes.single().tiedToNext && !c4Eighth.notes.single().tiedFromPrev)
+        assertEquals(480, c4Half.tickInBar)
+        assertEquals(1, c4Half.dashCount)
+        assertTrue(c4Half.notes.single().tiedFromPrev && !c4Half.notes.single().tiedToNext)
+        assertEquals(720, c4Dash.tickInBar)
+
+        val b1 = doc.measures[1].treble.items
+        assertEquals(4, b1.size) // 0 (240), 1 (240), 1· (360), 0_ (120)
+        val b1Quarter = b1[1] as JianpuItem.Chord
+        val b1DottedQuarter = b1[2] as JianpuItem.Chord
+        assertEquals(240, b1Quarter.tickInBar)
+        assertEquals(240, b1Quarter.durTicks)
+        assertTrue(b1Quarter.notes.single().tiedToNext)
+        assertEquals(480, b1DottedQuarter.tickInBar)
+        assertEquals(360, b1DottedQuarter.durTicks)
+        assertTrue(b1DottedQuarter.isDotted)
+        assertTrue(b1DottedQuarter.notes.single().tiedFromPrev)
     }
 }

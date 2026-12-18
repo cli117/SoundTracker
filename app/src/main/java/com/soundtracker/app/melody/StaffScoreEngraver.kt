@@ -54,8 +54,6 @@ object StaffScoreEngraver {
     // Legacy fallback pitch threshold (< G#3 / MIDI 56) for old archives without explicit StaffPart tags
     const val BASS_SPLIT_MIDI = 56
 
-    private val STANDARD_SLICE_STEPS = intArrayOf(16, 12, 8, 6, 4, 3, 2, 1)
-
     private data class PitchSpelling(
         val diatonicStep: Int, // oct * 7 + (0..6 for C..B)
         val isSharp: Boolean
@@ -242,17 +240,6 @@ object StaffScoreEngraver {
         else -> 16 to false
     }
 
-    private fun decomposeSteps(totalSteps: Int): List<Int> {
-        val out = mutableListOf<Int>()
-        var rem = totalSteps.coerceAtLeast(1)
-        while (rem > 0) {
-            val pick = STANDARD_SLICE_STEPS.firstOrNull { it <= rem } ?: 1
-            out += pick
-            rem -= pick
-        }
-        return out
-    }
-
     /**
      * Converts raw [MelodyScoreNote] items into bar-aligned, rhythmically valid notation slices
      * across `0 until totalBars` under [timeSignature], preserving exact Tuplet subdivisions (`2`, `3`, `5`, `6`),
@@ -311,13 +298,27 @@ object StaffScoreEngraver {
                 val endStep = min(maxStepLimit, rawStartStep + rawDurSteps)
                 if (endStep <= rawStartStep) continue
 
-                // Split across bar boundaries, then decompose each bar piece into standard rhythmic values
+                // Split across bar boundaries, then decompose each bar piece by metrical hierarchy
                 val pieces = mutableListOf<Pair<Int, Int>>() // (absStartStep, pieceSteps)
                 var cur = rawStartStep
                 while (cur < endStep) {
                     val barEnd = ((cur / stepsPerBar) + 1) * stepsPerBar
                     val chunkEnd = min(endStep, barEnd)
-                    val subSlices = decomposeSteps(chunkEnd - cur)
+                    val startStepInBar = cur % stepsPerBar
+                    val subSlices = if (n.isRest) {
+                        RhythmicNotationSplitter.decomposeRestSteps(
+                            startStepInBar = startStepInBar,
+                            durSteps = chunkEnd - cur,
+                            timeSignature = timeSignature,
+                            allowOnBeatDotted = true
+                        )
+                    } else {
+                        RhythmicNotationSplitter.decomposeNoteSteps(
+                            startStepInBar = startStepInBar,
+                            durSteps = chunkEnd - cur,
+                            timeSignature = timeSignature
+                        )
+                    }
                     var subCur = cur
                     for (st in subSlices) {
                         pieces += subCur to st
@@ -528,7 +529,12 @@ object StaffScoreEngraver {
                 runEnd++
             }
             if (runEnd <= step) runEnd = min(limitStep, step + 1)
-            val slices = decomposeSteps(runEnd - step)
+            val slices = RhythmicNotationSplitter.decomposeRestSteps(
+                startStepInBar = step,
+                durSteps = runEnd - step,
+                timeSignature = timeSignature,
+                allowOnBeatDotted = false
+            )
             var cur = step
             for (sl in slices) {
                 val (denom, dotted) = denomAndDotForSteps(sl)
@@ -3725,9 +3731,15 @@ object StaffScoreEngraver {
                         }
 
                         if (sym.tiedToNext) {
-                            val tieStartX = headX + headRx * 0.85f
                             val nextX = noteOriginX + ((chord.tickInBar + chord.durTicks) / ticksPerBar.toFloat()) * usableMeasureWidth
-                            val tieEndX = max(tieStartX + lineSpacing * 1.4f, nextX - headRx * 0.7f)
+                            val isCrossBarTie = (chord.tickInBar + chord.durTicks) >= ticksPerBar
+                            val (tieStartX, tieEndX) = computeOutgoingTieSpan(
+                                headX = headX,
+                                nextX = nextX,
+                                headRx = headRx,
+                                lineSpacing = lineSpacing,
+                                isCrossBarTie = isCrossBarTie
+                            )
                             drawTieArc(
                                 canvas = canvas,
                                 x1 = tieStartX,
@@ -5712,6 +5724,34 @@ object StaffScoreEngraver {
         val tieStartX = max(minStartX, preferredStartX)
         if (tieEndX <= tieStartX + max(2f, lineSpacing * 0.25f)) return null
         return tieStartX to tieEndX
+    }
+
+    /**
+     * Computes the horizontal `(x1, x2)` span for an outgoing tie arc.
+     *
+     * For cross-bar ties exiting the right edge of a measure, maintains a visible minimum length of
+     * `1.4 * lineSpacing`. For in-bar ties between two adjacent noteheads (such as a `16th ⌒ half`
+     * split across a beat boundary), prevents the arc from overshooting past the target notehead [nextX].
+     */
+    internal fun computeOutgoingTieSpan(
+        headX: Float,
+        nextX: Float,
+        headRx: Float,
+        lineSpacing: Float,
+        isCrossBarTie: Boolean
+    ): Pair<Float, Float> {
+        val wideStartX = headX + headRx * 0.85f
+        val wideEndX = nextX - headRx * 0.7f
+        if (isCrossBarTie) {
+            return wideStartX to max(wideStartX + lineSpacing * 1.4f, wideEndX)
+        }
+        val minArcWidth = max(2.5f, lineSpacing * 0.45f)
+        if (wideEndX >= wideStartX + minArcWidth) {
+            return wideStartX to wideEndX
+        }
+        val tightStartX = headX + headRx * 0.25f
+        val tightEndX = max(tightStartX + minArcWidth, nextX - headRx * 0.25f)
+        return tightStartX to min(tightEndX, nextX + headRx * 0.15f)
     }
 
     private fun drawTieArc(

@@ -301,8 +301,6 @@ data class JianpuSystemSlice(
  */
 object JianpuNotationBuilder {
 
-    private val STANDARD_SLICE_STEPS = intArrayOf(16, 12, 8, 6, 4, 3, 2, 1)
-
     private data class RawSlice(
         val sourceNoteId: String?,
         val barIndex: Int,
@@ -345,17 +343,6 @@ object JianpuNotationBuilder {
             if (melody.notes.isEmpty() && melody.chordSymbols.isEmpty()) melody.totalBars else barsFromNotes,
             min(melody.totalBars, max(1, barsFromNotes))
         ).coerceAtLeast(1)
-    }
-
-    internal fun decomposeSteps(totalSteps: Int): List<Int> {
-        val out = mutableListOf<Int>()
-        var rem = totalSteps.coerceAtLeast(1)
-        while (rem > 0) {
-            val pick = STANDARD_SLICE_STEPS.firstOrNull { it <= rem } ?: 1
-            out += pick
-            rem -= pick
-        }
-        return out
     }
 
     private fun denomAndDotForSteps(steps: Int): Pair<Int, Boolean> = when (steps) {
@@ -601,7 +588,14 @@ object JianpuNotationBuilder {
                     .coerceAtLeast(1)
                 val maxRemainingSteps = ((ticksPerBar - startTick) / TICKS_PER_STEP).coerceAtLeast(1)
                 val safeTotalSteps = min(totalSteps, maxRemainingSteps)
-                val subStepsList = decomposeSteps(safeTotalSteps)
+                val startStepInBar = (startTick.toFloat() / TICKS_PER_STEP.toFloat())
+                    .roundToInt()
+                    .coerceIn(0, (stepsPerBar - 1).coerceAtLeast(0))
+                val subStepsList = RhythmicNotationSplitter.decomposeNoteSteps(
+                    startStepInBar = startStepInBar,
+                    durSteps = safeTotalSteps,
+                    timeSignature = timeSignature
+                )
 
                 var curTick = startTick
                 for ((subIdx, st) in subStepsList.withIndex()) {
