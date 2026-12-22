@@ -21,6 +21,7 @@ import com.soundtracker.app.arranger.MAX_ARRANGER_TRACKS
 import com.soundtracker.app.arranger.MIN_CLIP_DURATION_MS
 import com.soundtracker.app.arranger.MultiTrackRealtimePlayer
 import com.soundtracker.app.arranger.normalizeClipFades
+import com.soundtracker.app.arranger.snapArrangerGainDb
 import com.soundtracker.app.audio.AudioCodecHelper
 import com.soundtracker.app.audio.NetEaseCloudMusicManager
 import com.soundtracker.app.audio.NetEaseLocalTrack
@@ -2160,7 +2161,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setArrangerTrackVolumeDb(trackId: String, gainDb: Float) {
-        val rounded = ((gainDb.coerceIn(-18f, 12f) * 2f).roundToInt()) / 2f
+        val rounded = snapArrangerGainDb(gainDb)
         _uiState.update { st ->
             st.copy(
                 arranger = st.arranger.copy(
@@ -2715,7 +2716,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setSelectedClipGainDb(gainDb: Float, recordUndo: Boolean = false) {
         val currentClip = _uiState.value.arranger.selectedClipWithTrack?.second ?: return
-        val rounded = ((gainDb.coerceIn(-18f, 12f) * 2f).roundToInt()) / 2f
+        val rounded = snapArrangerGainDb(gainDb)
         if (abs(currentClip.gainDb - rounded) < 0.01f) return
         if (recordUndo) {
             pushArrangerUndoSnapshot()

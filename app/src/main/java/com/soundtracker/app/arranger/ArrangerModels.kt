@@ -4,15 +4,37 @@ import com.soundtracker.app.dsp.NativeMixClip
 import java.io.File
 import java.util.UUID
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 const val MAX_ARRANGER_TRACKS = 10
 const val MIN_CLIP_DURATION_MS = 300L
 const val ARRANGER_SAMPLE_RATE = 44100
+const val MIN_ARRANGER_GAIN_DB = -48f
+const val MAX_ARRANGER_GAIN_DB = 24f
+const val ARRANGER_GAIN_STEP_DB = 0.5f
+const val MIN_ARRANGER_TOTAL_GAIN_DB = -96f
+const val MAX_ARRANGER_TOTAL_GAIN_DB = 48f
 const val DEFAULT_CLIP_FADE_MS = 2_000L
 const val FADE_ADJUST_STEP_MS = 100L
 const val MAX_FADE_SLIDER_MS = 10_000L
 const val DEFAULT_ARRANGER_PROJECT_TITLE = "未命名多轨工程"
+
+fun clampArrangerGainDb(gainDb: Float): Float =
+    if (gainDb.isFinite()) gainDb.coerceIn(MIN_ARRANGER_GAIN_DB, MAX_ARRANGER_GAIN_DB) else 0f
+
+fun snapArrangerGainDb(gainDb: Float): Float =
+    (clampArrangerGainDb(gainDb) / ARRANGER_GAIN_STEP_DB).roundToInt() * ARRANGER_GAIN_STEP_DB
+
+fun computeArrangerLinearGain(trackVolumeDb: Float, clipGainDb: Float): Float {
+    val safeTrack = if (trackVolumeDb.isFinite()) trackVolumeDb else 0f
+    val safeClip = if (clipGainDb.isFinite()) clipGainDb else 0f
+    val totalDb = (safeTrack + safeClip).coerceIn(
+        MIN_ARRANGER_TOTAL_GAIN_DB,
+        MAX_ARRANGER_TOTAL_GAIN_DB
+    )
+    return 10.0.pow(totalDb / 20.0).toFloat()
+}
 
 /**
  * Ensures [fadeInMs] and [fadeOutMs] are non-negative and their sum never exceeds [durationMs].
@@ -274,8 +296,7 @@ data class ArrangerUiState(
 
             for (clip in track.clips) {
                 if (!clip.wavFile.exists()) continue
-                val totalDb = (track.volumeDb + clip.gainDb).coerceIn(-48f, 24f)
-                val linGain = 10.0.pow(totalDb / 20.0).toFloat()
+                val linGain = computeArrangerLinearGain(track.volumeDb, clip.gainDb)
                 val startFrame = ((clip.timelineStartMs / 1000.0) * sampleRate).roundToLong().coerceAtLeast(0L)
                 val durFrames = ((clip.durationMs / 1000.0) * sampleRate).roundToLong().coerceAtLeast(1L)
                 val (normFadeInMs, normFadeOutMs) = normalizeClipFades(

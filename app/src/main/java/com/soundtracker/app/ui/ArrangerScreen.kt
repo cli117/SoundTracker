@@ -115,6 +115,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.soundtracker.app.arranger.ARRANGER_GAIN_STEP_DB
 import com.soundtracker.app.arranger.ArrangerClip
 import com.soundtracker.app.arranger.ArrangerProjectSummary
 import com.soundtracker.app.arranger.ArrangerTrack
@@ -122,8 +123,11 @@ import com.soundtracker.app.arranger.ArrangerUiState
 import com.soundtracker.app.arranger.DEFAULT_ARRANGER_PROJECT_TITLE
 import com.soundtracker.app.arranger.DEFAULT_CLIP_FADE_MS
 import com.soundtracker.app.arranger.FADE_ADJUST_STEP_MS
+import com.soundtracker.app.arranger.MAX_ARRANGER_GAIN_DB
 import com.soundtracker.app.arranger.MAX_ARRANGER_TRACKS
+import com.soundtracker.app.arranger.MIN_ARRANGER_GAIN_DB
 import com.soundtracker.app.arranger.MIN_CLIP_DURATION_MS
+import com.soundtracker.app.arranger.clampArrangerGainDb
 import com.soundtracker.app.arranger.computeFadeSliderMaxMs
 import com.soundtracker.app.arranger.normalizeClipFades
 import com.soundtracker.app.arranger.stepFadeDurationMs
@@ -1794,13 +1798,16 @@ private fun ArrangerConstantBottomDock(
                         color = TextSecondary,
                         maxLines = 1
                     )
-                    MiniSquareBtn("−") {
-                        onTrackVolumeChange(selTrack.id, selTrack.volumeDb - 0.5f)
+                    MiniSquareBtn(
+                        symbol = "−",
+                        enabled = selTrack.volumeDb > MIN_ARRANGER_GAIN_DB
+                    ) {
+                        onTrackVolumeChange(selTrack.id, selTrack.volumeDb - ARRANGER_GAIN_STEP_DB)
                     }
                     Slider(
-                        value = selTrack.volumeDb,
+                        value = clampArrangerGainDb(selTrack.volumeDb),
                         onValueChange = { onTrackVolumeChange(selTrack.id, it) },
-                        valueRange = -18f..12f,
+                        valueRange = MIN_ARRANGER_GAIN_DB..MAX_ARRANGER_GAIN_DB,
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(
                             thumbColor = CyanPrimary,
@@ -1808,8 +1815,11 @@ private fun ArrangerConstantBottomDock(
                             inactiveTrackColor = StudioBorder
                         )
                     )
-                    MiniSquareBtn("+") {
-                        onTrackVolumeChange(selTrack.id, selTrack.volumeDb + 0.5f)
+                    MiniSquareBtn(
+                        symbol = "+",
+                        enabled = selTrack.volumeDb < MAX_ARRANGER_GAIN_DB
+                    ) {
+                        onTrackVolumeChange(selTrack.id, selTrack.volumeDb + ARRANGER_GAIN_STEP_DB)
                     }
                     val volShape = RoundedCornerShape(7.dp)
                     Surface(
@@ -2009,9 +2019,14 @@ private fun ArrangerConstantBottomDock(
                                 color = TextSecondary,
                                 maxLines = 1
                             )
-                            MiniSquareBtn("−") { onSelectedClipGainChange(clip.gainDb - 0.5f, true) }
+                            MiniSquareBtn(
+                                symbol = "−",
+                                enabled = clip.gainDb > MIN_ARRANGER_GAIN_DB
+                            ) {
+                                onSelectedClipGainChange(clip.gainDb - ARRANGER_GAIN_STEP_DB, true)
+                            }
                             Slider(
-                                value = clip.gainDb,
+                                value = clampArrangerGainDb(clip.gainDb),
                                 onValueChange = { nextDb ->
                                     if (!gainDragUndoRecorded) {
                                         onBeginGestureUndo()
@@ -2020,7 +2035,7 @@ private fun ArrangerConstantBottomDock(
                                     onSelectedClipGainChange(nextDb, false)
                                 },
                                 onValueChangeFinished = { gainDragUndoRecorded = false },
-                                valueRange = -18f..12f,
+                                valueRange = MIN_ARRANGER_GAIN_DB..MAX_ARRANGER_GAIN_DB,
                                 modifier = Modifier.weight(1f),
                                 colors = SliderDefaults.colors(
                                     thumbColor = CyanPrimary,
@@ -2028,7 +2043,12 @@ private fun ArrangerConstantBottomDock(
                                     inactiveTrackColor = StudioBorder
                                 )
                             )
-                            MiniSquareBtn("+") { onSelectedClipGainChange(clip.gainDb + 0.5f, true) }
+                            MiniSquareBtn(
+                                symbol = "+",
+                                enabled = clip.gainDb < MAX_ARRANGER_GAIN_DB
+                            ) {
+                                onSelectedClipGainChange(clip.gainDb + ARRANGER_GAIN_STEP_DB, true)
+                            }
                             val gShape = RoundedCornerShape(7.dp)
                             Surface(
                                 shape = gShape,

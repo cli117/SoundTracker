@@ -297,7 +297,7 @@ void RealtimeMultiTrackEngine::setSchedule(
     }
 
     for (const auto& spec : clips) {
-        if (spec.durationFrames <= 0 || spec.linearGain <= 0.0001f || spec.wavPath.empty()) {
+        if (spec.durationFrames <= 0 || spec.linearGain <= 1e-5f || spec.wavPath.empty()) {
             continue;
         }
         std::shared_ptr<WavRandomAccessReader> reader;
@@ -509,7 +509,7 @@ bool renderMultiTrackMixdownToWav(
     activeClips.reserve(clips.size());
 
     for (const auto& spec : clips) {
-        if (spec.durationFrames <= 0 || spec.linearGain <= 0.0001f || spec.wavPath.empty()) continue;
+        if (spec.durationFrames <= 0 || spec.linearGain <= 1e-5f || spec.wavPath.empty()) continue;
         std::shared_ptr<WavRandomAccessReader> r;
         auto it = readers.find(spec.wavPath);
         if (it != readers.end()) {

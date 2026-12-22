@@ -207,7 +207,7 @@ object ArrangerProjectRepository {
                 val tName = tObj.optString("name", "音轨 ${i + 1}").ifBlank { "音轨 ${i + 1}" }
                 val muted = tObj.optBoolean("muted", false)
                 val solo = tObj.optBoolean("solo", false)
-                val volumeDb = tObj.optDouble("volumeDb", 0.0).toFloat().coerceIn(-18f, 12f)
+                val volumeDb = clampArrangerGainDb(tObj.optDouble("volumeDb", 0.0).toFloat())
                 val colorIndex = tObj.optInt("colorIndex", i % 6).coerceAtLeast(0)
 
                 val clipsArr = tObj.optJSONArray("clips")
@@ -227,7 +227,7 @@ object ArrangerProjectRepository {
                         val srcOut = cObj.optLong("sourceOutMs", srcDur)
                             .coerceIn(srcIn + MIN_CLIP_DURATION_MS, srcDur)
                         val clipDur = (srcOut - srcIn).coerceAtLeast(MIN_CLIP_DURATION_MS)
-                        val gainDb = cObj.optDouble("gainDb", 0.0).toFloat().coerceIn(-18f, 12f)
+                        val gainDb = clampArrangerGainDb(cObj.optDouble("gainDb", 0.0).toFloat())
                         val (fadeInMs, fadeOutMs) = normalizeClipFades(
                             fadeInMs = cObj.optLong("fadeInMs", 0L),
                             fadeOutMs = cObj.optLong("fadeOutMs", 0L),
