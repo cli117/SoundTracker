@@ -3103,7 +3103,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val ok = NativeAudioEngine.ensureStudioSoundFontLoaded(appContext)
                 _uiState.update { st -> st.copy(melody = st.melody.copy(soundFontLoaded = ok)) }
                 if (!ok) {
-                    sendMessage("乐器采样音源加载失败")
+                    sendMessage("乐器音源加载失败：${NativeAudioEngine.grandPianoLoadStatus()}")
                 }
                 ok
             }

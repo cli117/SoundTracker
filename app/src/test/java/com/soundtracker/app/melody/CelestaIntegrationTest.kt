@@ -192,7 +192,12 @@ class CelestaIntegrationTest {
             availablePresets.add(bankNum to presetNum)
         }
 
+        assertFalse(
+            "Old GeneralUser GS Grand Piano (0:0) must be removed from studio_instruments.sf2",
+            availablePresets.contains(0 to 0)
+        )
         for (inst in StudioInstrument.entries) {
+            if (inst == StudioInstrument.GRAND_PIANO) continue
             assertTrue(
                 "Missing SF2 preset bank=${inst.bank}, program=${inst.presetNumber} for ${inst.name}",
                 availablePresets.contains(inst.bank to inst.presetNumber)

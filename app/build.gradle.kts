@@ -4,18 +4,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val localNdkDir = rootProject.file(".tools/android-ndk")
+
 android {
     namespace = "com.soundtracker.app"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
-    ndkPath = rootProject.file(".tools/android-ndk").absolutePath
+    if (localNdkDir.exists()) {
+        ndkPath = localNdkDir.absolutePath
+    }
 
     defaultConfig {
         applicationId = "com.soundtracker.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 122
-        versionName = "1.2.2"
+        versionCode = 123
+        versionName = "1.2.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -110,6 +114,37 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+val requiredBinaryAssets = listOf(
+    "app/src/main/assets/models/htdemucs_ft_vocals_fp16weights.onnx",
+    "app/src/main/assets/models/inst_hq5_fp16weights.onnx",
+    "app/src/main/assets/soundfonts/grand_piano.sf2",
+    "app/src/main/assets/soundfonts/studio_instruments.sf2",
+    "app/src/main/jniLibs/arm64-v8a/libonnxruntime.so",
+    "app/src/main/jniLibs/armeabi-v7a/libonnxruntime.so",
+)
+val skipBinaryAssetSync =
+    project.findProperty("skipAssetSync")?.toString()?.equals("true", ignoreCase = true) == true
+val binaryAssetFiles = requiredBinaryAssets.map { rootProject.file(it) }
+val syncBinaryAssetsScript = rootProject.file("scripts/sync_binary_assets.py")
+
+val syncBinaryAssets by tasks.registering(Exec::class) {
+    group = "setup"
+    description = "Restores missing local binary assets (ONNX models, SF2 soundfonts, libonnxruntime.so) from the latest GitHub Release APK."
+    workingDir = rootProject.projectDir
+    commandLine("python3", syncBinaryAssetsScript.absolutePath)
+    onlyIf {
+        !skipBinaryAssetSync && binaryAssetFiles.any { !it.isFile || it.length() <= 0L }
+    }
+}
+
+tasks.matching { task ->
+    task.name == "preBuild" ||
+        (task.name.startsWith("merge") && (task.name.endsWith("Assets") || task.name.endsWith("JniLibFolders"))) ||
+        (task.name.startsWith("test") && task.name.endsWith("UnitTest"))
+}.configureEach {
+    dependsOn(syncBinaryAssets)
 }
 
 tasks.matching { it.name == "assembleRelease" }.configureEach {

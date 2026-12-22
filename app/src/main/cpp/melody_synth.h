@@ -48,6 +48,23 @@ bool ensureSoundFontLoadedFromFile(
 
 bool isSoundFontReady();
 
+// Loads and memory-maps the dedicated lossless multi-velocity Grand Piano `.sf2`
+// (zero-copy int16 view over mmap'd asset/file) so Grand Piano renders with full
+// stereo fidelity while the remaining 11 instruments stay untouched on the base bank.
+bool ensureGrandPianoSoundFontLoadedFromAssets(
+    AAssetManager* assetManager,
+    const std::string& assetRelPath,
+    std::string* errMsg = nullptr
+);
+
+bool ensureGrandPianoSoundFontLoadedFromFile(
+    const std::string& filePath,
+    std::string* errMsg = nullptr
+);
+
+bool isGrandPianoSoundFontReady();
+std::string getGrandPianoLoadStatus();
+
 // Sample-accurate real-time SoundFont2 synthesizer + Stereo Concert Reverb + Chorus + Metronome
 class RealtimeMelodySynthEngine {
 public:

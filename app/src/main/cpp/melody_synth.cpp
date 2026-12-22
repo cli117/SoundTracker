@@ -7,8 +7,14 @@
 #include "third_party/tsf.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
+#include <sstream>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace soundtracker {
 
@@ -16,6 +22,10 @@ namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kPi = 3.14159265358979323846f;
+constexpr int kGrandPianoPreset = 0;
+constexpr int kPianoUndampedTrebleMidi = 89; // F6..C8 acoustic grand piano undamped treble register
+constexpr float kDedicatedPianoVelCurveExponent = 0.14f;
+constexpr float kDedicatedPianoGainOffsetDb = 4.2f;
 constexpr int kCelestaPreset = 8;
 constexpr int kFingeredBassPreset = 33;
 constexpr int kStringsEnsemblePreset = 48;
@@ -65,6 +75,27 @@ inline bool isCelestaProfile(const InstrumentFxProfile& prof) {
     return prof.presetNumber == kCelestaPreset;
 }
 
+inline bool isGrandPianoProfile(const InstrumentFxProfile& prof) {
+    return prof.bank == 0 && prof.presetNumber == kGrandPianoPreset;
+}
+
+inline float resolvePianoSustainReleaseSec(int midiNote, float baseSustainSec) {
+    const float clamped = std::clamp(baseSustainSec, 0.020f, 15.0f);
+    // tsf.h decays to -80.1 dB over `release` seconds (-20 dB audible tail ~= 0.25 * release).
+    // Map musical pedal durations (>= 0.40s, default 0.85s) into true damper-pedal release time
+    // clearly richer than pedal-off natural damping (~1.28s), while honoring explicit short trims.
+    const float baseRelease = (clamped < 0.40f)
+        ? clamped
+        : std::clamp(std::max(1.65f, clamped * 2.50f), 1.65f, 15.0f);
+    if (midiNote >= kPianoUndampedTrebleMidi) {
+        return std::max(5.0f, baseRelease);
+    }
+    // Acoustic grand piano strings sustain longer in the bass and decay faster in the upper register
+    const float regOffset = std::clamp((60.0f - static_cast<float>(midiNote)) / 36.0f, -0.75f, 1.0f);
+    const float mult = 1.0f + (regOffset >= 0.0f ? regOffset * 0.36f : regOffset * 0.24f);
+    return std::clamp(baseRelease * mult, 0.14f, 15.0f);
+}
+
 inline float resolveExpressiveReleaseSec(ExpressiveMode mode, bool sustainOn, float sustainDurationSec) {
     if (!sustainOn) {
         // tsf.h decays to -80.1 dB over `release` seconds (-20 dB audible tail ~= 0.25 * release).
@@ -96,6 +127,15 @@ inline bool isVoiceReleasable(const struct tsf_voice* v) {
 
 std::mutex gSfMutex;
 tsf* gBaseSoundFont = nullptr;
+tsf* gPianoSoundFont = nullptr;
+
+struct MappedPianoStorage {
+    void* mapBase = MAP_FAILED;
+    size_t mapLen = 0;
+    AAsset* fallbackAsset = nullptr;
+};
+MappedPianoStorage gPianoMappedStorage;
+std::string gPianoLoadStatus = "NOT_LOADED";
 
 // Neutralizes SF2 `Fast Strings` (Preset 48) hardcoded bright modEnv filter sweep and LFO vibrato,
 // establishing a clean 1.0 sustain plateau controlled smoothly in dB by StringsVoiceModTracker.
@@ -173,17 +213,28 @@ void prepareLoadedSoundFontPresets(tsf* sf) {
 // never reallocate channel arrays on the audio thread:
 //   ch 0 = Live Keyboard Slot 0,  ch 1 = Sequencer Slot 0
 //   ch 2 = Live Keyboard Slot 1,  ch 3 = Sequencer Slot 1
-void applySlotToChannels(tsf* instance, int slot, const InstrumentFxProfile& prof) {
+void applySlotToChannels(
+    tsf* instance,
+    int slot,
+    const InstrumentFxProfile& prof,
+    bool isDedicatedPiano = false
+) {
     if (!instance) return;
+    // Grand Piano is exclusively served by the dedicated lossless piano bank; never map it onto
+    // the base 11-instrument bank (which no longer contains Preset 0).
+    if (!isDedicatedPiano && isGrandPianoProfile(prof)) return;
     const int baseCh = (slot == 1) ? 2 : 0;
-    int presetIdx = tsf_get_presetindex(instance, prof.bank, prof.presetNumber);
+    int presetIdx = isDedicatedPiano
+        ? tsf_get_presetindex(instance, 0, 0)
+        : tsf_get_presetindex(instance, prof.bank, prof.presetNumber);
     if (presetIdx < 0) {
         presetIdx = tsf_get_presetindex(instance, 0, prof.presetNumber);
     }
     if (presetIdx < 0 && tsf_get_presetcount(instance) > 0) {
         presetIdx = 0;
     }
-    const float linGain = std::pow(10.0f, std::clamp(prof.gainDb, -24.0f, 18.0f) / 20.0f);
+    const float effectiveGainDb = prof.gainDb + (isDedicatedPiano ? kDedicatedPianoGainOffsetDb : 0.0f);
+    const float linGain = std::pow(10.0f, std::clamp(effectiveGainDb, -24.0f, 24.0f) / 20.0f);
     for (int ch = baseCh; ch <= baseCh + 1; ++ch) {
         if (presetIdx >= 0) {
             tsf_channel_set_presetindex(instance, ch, presetIdx);
@@ -744,14 +795,16 @@ void dampSustainingVoicesOnChannel(
     tsf* f,
     int channel,
     bool isStrings = false,
-    StringsVoiceModTracker* modTracker = nullptr
+    StringsVoiceModTracker* modTracker = nullptr,
+    bool isDedicatedPiano = false
 ) {
     if (!f || !f->voices) return;
-    const float targetRel = isStrings ? 1.15f : 0.16f;
+    const float targetRel = isStrings ? 1.15f : (isDedicatedPiano ? 0.26f : 0.16f);
     const int fastSamples = std::max(64, static_cast<int>(targetRel * f->outSampleRate));
     struct tsf_voice *v = f->voices, *vEnd = v + f->voiceNum;
     for (; v != vEnd; ++v) {
         if (v->playingPreset == -1 || v->playingChannel != channel) continue;
+        if (isDedicatedPiano && v->playingKey >= kPianoUndampedTrebleMidi) continue;
         if (v->ampenv.segment == TSF_SEGMENT_RELEASE && v->ampenv.samplesUntilNextSegment > fastSamples) {
             v->ampenv.parameters.release = targetRel;
             tsf_voice_envelope_nextsegment(&v->ampenv, TSF_SEGMENT_SUSTAIN, f->outSampleRate);
@@ -927,6 +980,58 @@ std::vector<ScheduledSeqNote> buildShapedSynthSequence(
                 if (a.startFrame != b.startFrame) return a.startFrame < b.startFrame;
                 return a.midiNote < b.midiNote;
             });
+
+            // Gentle pianist humanization for Grand Piano: subtle 3..6.5ms chord micro-roll,
+            // soft inner-voice balance so melody sings on top, and gentle weak-subdivision breath
+            // so repeated accompaniment figures feel warm and relaxed rather than mechanically hammered.
+            if (isGrandPianoProfile(prof)) {
+                size_t ci = 0;
+                const int64_t shortAccompFrames = std::llround(0.55 * sr);
+                for (size_t i = 0; i < notes.size();) {
+                    const int64_t cStart = notes[i].nominalStartFrame;
+                    size_t j = i + 1;
+                    while (j < notes.size() && (notes[j].nominalStartFrame - cStart) <= kClusterWindowFrames) {
+                        ++j;
+                    }
+                    const size_t count = j - i;
+                    const float rollSpanMs = (count == 2) ? 3.2f : ((count == 3) ? 4.8f : 6.4f);
+
+                    // Subtle musical phrasing breath on repetitive short accompaniment patterns
+                    bool allShortSoft = true;
+                    for (size_t k = 0; k < count; ++k) {
+                        const auto& ev = notes[i + k];
+                        if (ev.durationFrames > shortAccompFrames ||
+                            (ev.flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 ||
+                            ev.velocity > 0.92f) {
+                            allShortSoft = false;
+                            break;
+                        }
+                    }
+                    const float breathScale = allShortSoft ? ((ci % 2 == 1) ? 0.915f : 0.965f) : 1.0f;
+
+                    for (size_t k = 0; k < count; ++k) {
+                        ScheduledSeqNote& ev = notes[i + k];
+                        float velScale = breathScale;
+                        // In a simultaneous chord, soften lower/inner accompaniment voices slightly
+                        // so the upper melody sings cleanly without stacked hammer harshness.
+                        if (count >= 2 && k + 1 < count && (ev.flags & kSynthFlagSuppressVelCrisp) == 0) {
+                            velScale *= 0.90f;
+                        }
+                        ev.velocity = std::clamp(ev.velocity * velScale, kMinSynthVelocity, kMaxSynthVelocity);
+
+                        if (count >= 2 && k > 0 && (ev.flags & kSynthFlagCrispRelease) == 0) {
+                            const float offsetMs = rollSpanMs * (static_cast<float>(k) / static_cast<float>(count - 1));
+                            const int64_t offFrames = std::llround((static_cast<double>(offsetMs) / 1000.0) * sr);
+                            const int64_t origEnd = ev.startFrame + std::max<int64_t>(256, ev.durationFrames);
+                            ev.startFrame = ev.nominalStartFrame + offFrames;
+                            ev.durationFrames = std::max<int64_t>(256, origEnd - ev.startFrame);
+                        }
+                    }
+                    i = j;
+                    ++ci;
+                }
+            }
+
             shaped.insert(shaped.end(), notes.begin(), notes.end());
             continue;
         }
@@ -1111,14 +1216,189 @@ void configureTsfInstance(
     tsf* instance,
     int sampleRate,
     const InstrumentFxProfile& slot0Prof,
-    const InstrumentFxProfile& slot1Prof
+    const InstrumentFxProfile& slot1Prof,
+    bool isDedicatedPiano = false
 ) {
     if (!instance) return;
-    tsf_set_max_voices(instance, 128);
+    tsf_set_max_voices(instance, isDedicatedPiano ? 192 : 128);
     tsf_set_output(instance, TSF_STEREO_INTERLEAVED, sampleRate, 0.0f);
-    applySlotToChannels(instance, 0, slot0Prof);
-    applySlotToChannels(instance, 1, slot1Prof);
+    applySlotToChannels(instance, 0, slot0Prof, isDedicatedPiano);
+    applySlotToChannels(instance, 1, slot1Prof, isDedicatedPiano);
 }
+
+// Concert Hall Stereo Tone Shaping & Early Reflections exclusively for the Salamander C5 Grand Piano.
+// Gently rounds close-mic hammer hardness (2.5 kHz) and low-mid boxiness (330 Hz), adds silky upper
+// concert air (5.8 kHz), and wraps dry close-mic samples in warm wooden hall early reflections.
+class PianoAcousticsStage {
+public:
+    explicit PianoAcousticsStage(int sampleRate) : sampleRate_(std::max(8000, sampleRate)) {
+        const double sr = static_cast<double>(sampleRate_);
+        tapL_[0] = std::max(8, static_cast<int>(std::llround(0.0079 * sr)));
+        tapL_[1] = std::max(16, static_cast<int>(std::llround(0.0151 * sr)));
+        tapL_[2] = std::max(24, static_cast<int>(std::llround(0.0233 * sr)));
+        tapL_[3] = std::max(32, static_cast<int>(std::llround(0.0337 * sr)));
+        tapR_[0] = std::max(10, static_cast<int>(std::llround(0.0107 * sr)));
+        tapR_[1] = std::max(18, static_cast<int>(std::llround(0.0187 * sr)));
+        tapR_[2] = std::max(28, static_cast<int>(std::llround(0.0277 * sr)));
+        tapR_[3] = std::max(36, static_cast<int>(std::llround(0.0379 * sr)));
+        maxLen_ = std::max(tapL_[3], tapR_[3]) + 16;
+        bufL_.assign(static_cast<size_t>(maxLen_), 0.0f);
+        bufR_.assign(static_cast<size_t>(maxLen_), 0.0f);
+        writeIdx_ = 0;
+
+        // Warm ~4.8 kHz air-absorption low-pass & ~115 Hz low-cut on early reflections
+        const float dt = 1.0f / static_cast<float>(sampleRate_);
+        const float rcLp = 1.0f / (kTwoPi * 4800.0f);
+        lpAlpha_ = dt / (rcLp + dt);
+        const float rcHp = 1.0f / (kTwoPi * 115.0f);
+        hpAlpha_ = rcHp / (rcHp + dt);
+
+        // 3-band concert piano tone shaping:
+        // 1) Ease 330 Hz close-mic boxiness (-1.8 dB)
+        // 2) Soften 2.5 kHz woody hammer knock (-2.6 dB) for velvety lyric touch
+        // 3) Add silky 5.8 kHz air harmonic sheen (+2.8 dB) for crystal openness
+        eqBox_.setPeaking(sr, 330.0, 0.85, -1.8);
+        eqHammer_.setPeaking(sr, 2500.0, 0.70, -2.6);
+        eqAir_.setHighShelf(sr, 5800.0, 0.75, +2.8);
+    }
+
+    void reset() {
+        std::fill(bufL_.begin(), bufL_.end(), 0.0f);
+        std::fill(bufR_.begin(), bufR_.end(), 0.0f);
+        writeIdx_ = 0;
+        lpL_ = lpR_ = 0.0f;
+        hpInL_ = hpOutL_ = hpInR_ = hpOutR_ = 0.0f;
+        eqBox_.reset();
+        eqHammer_.reset();
+        eqAir_.reset();
+    }
+
+    void processInPlace(float* interleavedLR, int numFrames, float reverbSend) {
+        const float erMix = std::clamp(reverbSend * 1.15f, 0.0f, 0.44f);
+        // Phase-aligned AB soundstage sits wide and natural (~90% width) with solid mono compatibility.
+        constexpr float kStereoWidth = 0.90f;
+        constexpr float kGain[4] = {0.145f, -0.105f, 0.078f, -0.056f};
+        for (int i = 0; i < numFrames; ++i) {
+            const float rawL = interleavedLR[i * 2];
+            const float rawR = interleavedLR[i * 2 + 1];
+            const float mid = 0.5f * (rawL + rawR);
+            const float side = 0.5f * (rawL - rawR) * kStereoWidth;
+            float inL = mid + side;
+            float inR = mid - side;
+
+            // Gentle velvety concert tone shaping
+            eqBox_.process(inL, inR);
+            eqHammer_.process(inL, inR);
+            eqAir_.process(inL, inR);
+
+            if (erMix <= 0.001f) {
+                interleavedLR[i * 2] = inL;
+                interleavedLR[i * 2 + 1] = inR;
+                continue;
+            }
+
+            const float feedL = hpAlpha_ * (hpOutL_ + inL - hpInL_);
+            hpInL_ = inL;
+            hpOutL_ = feedL;
+            const float feedR = hpAlpha_ * (hpOutR_ + inR - hpInR_);
+            hpInR_ = inR;
+            hpOutR_ = feedR;
+
+            bufL_[writeIdx_] = feedL;
+            bufR_[writeIdx_] = feedR;
+
+            float erL = 0.0f;
+            float erR = 0.0f;
+            for (int t = 0; t < 4; ++t) {
+                const int idxLL = (writeIdx_ - tapL_[t] + maxLen_) % maxLen_;
+                const int idxRR = (writeIdx_ - tapR_[t] + maxLen_) % maxLen_;
+                erL += (bufL_[idxLL] * 0.62f + bufR_[idxRR] * 0.38f) * kGain[t];
+                erR += (bufR_[idxRR] * 0.62f + bufL_[idxLL] * 0.38f) * kGain[t];
+            }
+
+            lpL_ += lpAlpha_ * (erL - lpL_);
+            lpR_ += lpAlpha_ * (erR - lpR_);
+            if (std::fabs(lpL_) < 1e-18f) lpL_ = 0.0f;
+            if (std::fabs(lpR_) < 1e-18f) lpR_ = 0.0f;
+
+            interleavedLR[i * 2]     = inL + lpL_ * erMix;
+            interleavedLR[i * 2 + 1] = inR + lpR_ * erMix;
+
+            if (++writeIdx_ >= maxLen_) writeIdx_ = 0;
+        }
+    }
+
+private:
+    struct StereoBiquad {
+        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+        double z1L = 0.0, z2L = 0.0, z1R = 0.0, z2R = 0.0;
+
+        void reset() { z1L = z2L = z1R = z2R = 0.0; }
+
+        void setPeaking(double sr, double freqHz, double q, double gainDb) {
+            const double A = std::pow(10.0, gainDb / 40.0);
+            const double w0 = 2.0 * static_cast<double>(kPi) * std::clamp(freqHz / sr, 0.001, 0.45);
+            const double alpha = std::sin(w0) / (2.0 * std::max(0.1, q));
+            const double c = std::cos(w0);
+            const double a0 = 1.0 + alpha / A;
+            b0 = (1.0 + alpha * A) / a0;
+            b1 = (-2.0 * c) / a0;
+            b2 = (1.0 - alpha * A) / a0;
+            a1 = (-2.0 * c) / a0;
+            a2 = (1.0 - alpha / A) / a0;
+        }
+
+        void setHighShelf(double sr, double freqHz, double slope, double gainDb) {
+            const double A = std::pow(10.0, gainDb / 40.0);
+            const double w0 = 2.0 * static_cast<double>(kPi) * std::clamp(freqHz / sr, 0.001, 0.45);
+            const double c = std::cos(w0);
+            const double s = std::sin(w0);
+            const double alpha = (s / 2.0) * std::sqrt((A + 1.0 / A) * (1.0 / std::max(0.2, slope) - 1.0) + 2.0);
+            const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
+            const double a0 = (A + 1.0) - (A - 1.0) * c + twoSqrtAAlpha;
+            b0 = (A * ((A + 1.0) + (A - 1.0) * c + twoSqrtAAlpha)) / a0;
+            b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * c)) / a0;
+            b2 = (A * ((A + 1.0) + (A - 1.0) * c - twoSqrtAAlpha)) / a0;
+            a1 = (2.0 * ((A - 1.0) - (A + 1.0) * c)) / a0;
+            a2 = ((A + 1.0) - (A - 1.0) * c - twoSqrtAAlpha) / a0;
+        }
+
+        inline void process(float& L, float& R) {
+            const double xL = static_cast<double>(L);
+            const double yL = b0 * xL + z1L;
+            z1L = b1 * xL - a1 * yL + z2L;
+            z2L = b2 * xL - a2 * yL;
+            if (std::fabs(z1L) < 1e-24) z1L = 0.0;
+            if (std::fabs(z2L) < 1e-24) z2L = 0.0;
+            L = static_cast<float>(yL);
+
+            const double xR = static_cast<double>(R);
+            const double yR = b0 * xR + z1R;
+            z1R = b1 * xR - a1 * yR + z2R;
+            z2R = b2 * xR - a2 * yR;
+            if (std::fabs(z1R) < 1e-24) z1R = 0.0;
+            if (std::fabs(z2R) < 1e-24) z2R = 0.0;
+            R = static_cast<float>(yR);
+        }
+    };
+
+    int sampleRate_;
+    int tapL_[4] = {348, 666, 1028, 1486};
+    int tapR_[4] = {472, 825, 1222, 1671};
+    int maxLen_ = 1700;
+    std::vector<float> bufL_;
+    std::vector<float> bufR_;
+    int writeIdx_ = 0;
+    float lpAlpha_ = 0.41f;
+    float hpAlpha_ = 0.98f;
+    float lpL_ = 0.0f;
+    float lpR_ = 0.0f;
+    float hpInL_ = 0.0f, hpOutL_ = 0.0f;
+    float hpInR_ = 0.0f, hpOutR_ = 0.0f;
+    StereoBiquad eqBox_;
+    StereoBiquad eqHammer_;
+    StereoBiquad eqAir_;
+};
 
 // ============================================================================
 // Studio Stereo Concert Reverb + Quadrature Chorus + Safety Limiter
@@ -1431,6 +1711,173 @@ static tsf* cloneSharedSoundFontInstance() {
     return tsf_copy(gBaseSoundFont);
 }
 
+static tsf* cloneSharedPianoSoundFontInstance() {
+    std::lock_guard<std::mutex> lock(gSfMutex);
+    if (!gPianoSoundFont) return nullptr;
+    return tsf_copy(gPianoSoundFont);
+}
+
+bool ensureGrandPianoSoundFontLoadedFromAssets(
+    AAssetManager* assetManager,
+    const std::string& assetRelPath,
+    std::string* errMsg
+) {
+    std::lock_guard<std::mutex> lock(gSfMutex);
+    if (gPianoSoundFont != nullptr) return true;
+    if (!assetManager) {
+        gPianoLoadStatus = "FAIL:AssetManager is null";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+
+    std::string fdDiag;
+    // Fast path: zero-copy mmap over uncompressed APK asset FD (near-instant load, zero heap PCM bloat)
+    AAsset* asset = AAssetManager_open(assetManager, assetRelPath.c_str(), AASSET_MODE_UNKNOWN);
+    if (!asset) {
+        gPianoLoadStatus = "FAIL:missing asset " + assetRelPath;
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+
+#ifdef __ANDROID__
+    off64_t fdStart = 0;
+    off64_t fdLen = 0;
+    const int fd = AAsset_openFileDescriptor64(asset, &fdStart, &fdLen);
+#else
+    off_t fdStart = 0;
+    off_t fdLen = 0;
+    const int fd = AAsset_openFileDescriptor(asset, &fdStart, &fdLen);
+#endif
+    if (fd >= 0 && fdLen > 12) {
+        AAsset_close(asset);
+        long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize <= 0) pageSize = 4096;
+        const int64_t alignedStart = (static_cast<int64_t>(fdStart) / pageSize) * pageSize;
+        const size_t pageDelta = static_cast<size_t>(static_cast<int64_t>(fdStart) - alignedStart);
+        const size_t mapLen = pageDelta + static_cast<size_t>(fdLen);
+#ifdef __ANDROID__
+        void* mapBase = mmap64(nullptr, mapLen, PROT_READ, MAP_PRIVATE, fd, static_cast<off64_t>(alignedStart));
+#else
+        void* mapBase = mmap(nullptr, mapLen, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(alignedStart));
+#endif
+        const int mapErrno = errno;
+        close(fd);
+        if (mapBase != MAP_FAILED) {
+            const uint8_t* dataPtr = static_cast<const uint8_t*>(mapBase) + pageDelta;
+            tsf* loaded = tsf_load_memory_s16_nocopy(dataPtr, static_cast<size_t>(fdLen));
+            if (loaded) {
+                tsf_set_velocity_curve(loaded, kDedicatedPianoVelCurveExponent);
+                tsf_set_cubic_interpolation(loaded, 1);
+                gPianoMappedStorage.mapBase = mapBase;
+                gPianoMappedStorage.mapLen = mapLen;
+                gPianoSoundFont = loaded;
+                std::ostringstream oss;
+                oss << "OK:mmap(len=" << fdLen << ",off=" << fdStart
+                    << ",pg=" << pageSize << ",ownsS16=" << loaded->ownsFontSamplesS16 << ")";
+                gPianoLoadStatus = oss.str();
+                return true;
+            }
+            munmap(mapBase, mapLen);
+            gPianoLoadStatus = "FAIL:tsf_load_memory_s16_nocopy(mmap)";
+            if (errMsg) *errMsg = gPianoLoadStatus;
+            return false;
+        }
+        std::ostringstream oss;
+        oss << "mmap_err=" << mapErrno << "(" << std::strerror(mapErrno) << ")";
+        fdDiag = oss.str();
+    } else {
+        std::ostringstream oss;
+        oss << "openFd=" << fd << ",len=" << fdLen;
+        fdDiag = oss.str();
+        if (fd >= 0) close(fd);
+        AAsset_close(asset);
+    }
+
+    // Fallback path if asset could not be opened as an uncompressed FD: keep AAsset buffer alive
+    AAsset* bufAsset = AAssetManager_open(assetManager, assetRelPath.c_str(), AASSET_MODE_BUFFER);
+    if (!bufAsset) {
+        gPianoLoadStatus = "FAIL:open_buf(" + fdDiag + ")";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    const off_t len = AAsset_getLength(bufAsset);
+    const void* buf = AAsset_getBuffer(bufAsset);
+    tsf* loaded = (buf != nullptr && len > 12)
+        ? tsf_load_memory_s16_nocopy(buf, static_cast<size_t>(len))
+        : nullptr;
+    if (!loaded) {
+        AAsset_close(bufAsset);
+        std::ostringstream oss;
+        oss << "FAIL:parse_buf(" << fdDiag << ",buf=" << (buf ? "nonnull" : "null") << ",len=" << len << ")";
+        gPianoLoadStatus = oss.str();
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    tsf_set_velocity_curve(loaded, kDedicatedPianoVelCurveExponent);
+    tsf_set_cubic_interpolation(loaded, 1);
+    gPianoMappedStorage.fallbackAsset = bufAsset;
+    gPianoSoundFont = loaded;
+    std::ostringstream oss;
+    oss << "OK:asset_buf(len=" << len << ",ownsS16=" << loaded->ownsFontSamplesS16 << "," << fdDiag << ")";
+    gPianoLoadStatus = oss.str();
+    return true;
+}
+
+bool ensureGrandPianoSoundFontLoadedFromFile(
+    const std::string& filePath,
+    std::string* errMsg
+) {
+    std::lock_guard<std::mutex> lock(gSfMutex);
+    if (gPianoSoundFont != nullptr) return true;
+    const int fd = open(filePath.c_str(), O_RDONLY);
+    if (fd < 0) {
+        gPianoLoadStatus = "FAIL:open(" + filePath + ")";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size <= 12) {
+        close(fd);
+        gPianoLoadStatus = "FAIL:fstat(" + filePath + ")";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    const size_t fileLen = static_cast<size_t>(st.st_size);
+    void* mapBase = mmap(nullptr, fileLen, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapBase == MAP_FAILED) {
+        gPianoLoadStatus = "FAIL:mmap(" + filePath + ")";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    tsf* loaded = tsf_load_memory_s16_nocopy(mapBase, fileLen);
+    if (!loaded) {
+        munmap(mapBase, fileLen);
+        gPianoLoadStatus = "FAIL:parse(" + filePath + ")";
+        if (errMsg) *errMsg = gPianoLoadStatus;
+        return false;
+    }
+    tsf_set_velocity_curve(loaded, kDedicatedPianoVelCurveExponent);
+    tsf_set_cubic_interpolation(loaded, 1);
+    gPianoMappedStorage.mapBase = mapBase;
+    gPianoMappedStorage.mapLen = fileLen;
+    gPianoSoundFont = loaded;
+    std::ostringstream oss;
+    oss << "OK:file_mmap(len=" << fileLen << ",ownsS16=" << loaded->ownsFontSamplesS16 << ")";
+    gPianoLoadStatus = oss.str();
+    return true;
+}
+
+bool isGrandPianoSoundFontReady() {
+    std::lock_guard<std::mutex> lock(gSfMutex);
+    return gPianoSoundFont != nullptr;
+}
+
+std::string getGrandPianoLoadStatus() {
+    std::lock_guard<std::mutex> lock(gSfMutex);
+    return gPianoLoadStatus;
+}
+
 // ============================================================================
 // Expressive Note Flags & Voice Articulation Helpers
 // ============================================================================
@@ -1444,6 +1891,7 @@ struct ActiveSeqNote {
     float fpDuckRemainingDb = 0.0f;
     bool hasPlayIndex = false;
     unsigned int playIndex = 0;
+    bool usesPianoSynth = false;
 };
 
 static bool triggerExpressiveChannelNoteOn(
@@ -1466,8 +1914,18 @@ static bool triggerExpressiveChannelNoteOn(
     }
 
     const float midiVel = std::clamp(rawVelocity, kMinSynthVelocity, 1.0f);
+    const bool isDedicatedPiano = !isStrings && isGrandPianoProfile(prof);
+    const bool velTriggeredCrispEarly = (flags & kSynthFlagSuppressVelCrisp) == 0 && rawVelocity > 1.01f;
+    const bool isCrispPiano = isDedicatedPiano &&
+        ((flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 || velTriggeredCrispEarly);
+    // Remap standard score/keyboard velocity (0.85) into warm felt mp/mf layers (v8..v10) rather than
+    // harsh forte strikes (v14), keeping v14..v16 for genuine forte/ff/accented strikes (>= 0.94).
+    const float effectiveMidiVel = isDedicatedPiano
+        ? std::clamp(std::pow(midiVel, isCrispPiano ? 1.55f : 2.45f), kMinSynthVelocity, 1.0f)
+        : midiVel;
+
     const unsigned int notePlayIdx = f->voicePlayIndex;
-    const int ok = tsf_channel_note_on(f, channel, key, midiVel);
+    const int ok = tsf_channel_note_on(f, channel, key, effectiveMidiVel);
     if (!ok) return false;
 
     if (outPlayIndex) *outPlayIndex = notePlayIdx;
@@ -1478,7 +1936,8 @@ static bool triggerExpressiveChannelNoteOn(
 
     const bool isBass = !isStrings && isFingeredBassProfile(prof);
     const bool isCelesta = !isStrings && isCelestaProfile(prof);
-    if (f->voices && !isStrings && (extraDb > 0.0f || isBass || isCelesta)) {
+    const bool softPianoAttack = isDedicatedPiano && !isCrispPiano && rawVelocity < 0.94f;
+    if (f->voices && !isStrings && (extraDb > 0.0f || isBass || isCelesta || softPianoAttack)) {
         const bool velTriggeredCrisp = (flags & kSynthFlagSuppressVelCrisp) == 0 && rawVelocity > 1.01f;
         const bool crisp = (flags & (kSynthFlagCrispRelease | kSynthFlagFortepianoDuck)) != 0 ||
                            velTriggeredCrisp;
@@ -1511,6 +1970,11 @@ static bool triggerExpressiveChannelNoteOn(
                 v->playingKey == key) {
                 if (extraDb > 0.0f) {
                     v->noteGainDB += extraDb;
+                }
+                if (softPianoAttack) {
+                    // Subtle 2.0ms felt cushion smooths close-mic initial hammer spike without audible lag
+                    v->ampenv.parameters.attack = 0.0020f;
+                    tsf_voice_envelope_nextsegment(&v->ampenv, TSF_SEGMENT_NONE, f->outSampleRate);
                 }
                 if (isBass && v->region && v->region->modEnvToFilterFc > 0 &&
                     v->modenv.segment == TSF_SEGMENT_DECAY && v->modenv.samplesUntilNextSegment > 0) {
@@ -1692,19 +2156,25 @@ static void releaseExpressiveSeqNote(
     tsf* f,
     const ActiveSeqNote& active,
     const InstrumentFxProfile& prof,
+    bool isDedicatedPiano = false,
     StringsVoiceModTracker* modTracker = nullptr
 ) {
+    if (!f) return;
     const ExpressiveMode exprMode = resolveExpressiveMode(prof);
     const bool isStrings = (exprMode != ExpressiveMode::NONE);
     bool targetSustainOn = isStrings ? true : prof.sustainPedal;
     float targetReleaseSec = isStrings
         ? resolveExpressiveReleaseSec(exprMode, prof.sustainPedal, prof.sustainDurationSec)
-        : (prof.sustainPedal ? prof.sustainDurationSec : 0.0f);
+        : (prof.sustainPedal
+            ? (isDedicatedPiano
+                ? resolvePianoSustainReleaseSec(active.midiNote, prof.sustainDurationSec)
+                : prof.sustainDurationSec)
+            : 0.0f);
 
     if ((active.flags & kSynthFlagCrispRelease) != 0) {
         // Staccato / Staccatissimo / Marcato always damp crisply even when sustain pedal is ON
         targetSustainOn = true;
-        targetReleaseSec = isStrings ? 0.140f : 0.045f;
+        targetReleaseSec = isStrings ? 0.140f : (isDedicatedPiano ? 0.115f : 0.045f);
     } else if (isStrings && (active.flags & kSynthFlagStringsCrossfade) != 0) {
         targetSustainOn = true;
         targetReleaseSec = prof.sustainPedal
@@ -1716,6 +2186,10 @@ static void releaseExpressiveSeqNote(
             targetReleaseSec = prof.sustainPedal
                 ? std::min(resolveExpressiveReleaseSec(exprMode, true, prof.sustainDurationSec), 1.45f)
                 : 1.10f;
+        } else if (isDedicatedPiano) {
+            targetReleaseSec = prof.sustainPedal
+                ? std::min(resolvePianoSustainReleaseSec(active.midiNote, prof.sustainDurationSec), 1.35f)
+                : 0.85f;
         } else {
             targetReleaseSec = prof.sustainPedal
                 ? std::min(prof.sustainDurationSec, 0.220f)
@@ -1760,8 +2234,10 @@ static void releaseExpressiveSeqNote(
 struct RealtimeMelodySynthEngine::Impl {
     std::mutex mutex;
     tsf* synth = nullptr;
+    tsf* pianoSynth = nullptr;
     InstrumentFxProfile slotProfiles[2];
     StudioStereoFxRack fxRack;
+    PianoAcousticsStage pianoAcoustics;
     StringsVoiceModTracker modTracker;
     int sampleRate = 44100;
 
@@ -1793,17 +2269,18 @@ struct RealtimeMelodySynthEngine::Impl {
     float clickFreqHz = 880.0f;
     float clickGain = 0.0f;
 
-    explicit Impl(int sr) : fxRack(sr), sampleRate(sr) {
-        synth = cloneSharedSoundFontInstance();
-        if (synth) {
-            configureTsfInstance(synth, sr, slotProfiles[0], slotProfiles[1]);
-        }
+    explicit Impl(int sr) : fxRack(sr), pianoAcoustics(sr), sampleRate(sr) {
+        ensureSynthInitialized(sr);
     }
 
     ~Impl() {
         if (synth) {
             tsf_close(synth);
             synth = nullptr;
+        }
+        if (pianoSynth) {
+            tsf_close(pianoSynth);
+            pianoSynth = nullptr;
         }
     }
 
@@ -1812,9 +2289,23 @@ struct RealtimeMelodySynthEngine::Impl {
         if (!synth) {
             synth = cloneSharedSoundFontInstance();
             if (synth) {
-                configureTsfInstance(synth, sr, slotProfiles[0], slotProfiles[1]);
+                configureTsfInstance(synth, sr, slotProfiles[0], slotProfiles[1], /*isDedicatedPiano=*/false);
             }
         }
+        if (!pianoSynth) {
+            pianoSynth = cloneSharedPianoSoundFontInstance();
+            if (pianoSynth) {
+                configureTsfInstance(pianoSynth, sr, slotProfiles[0], slotProfiles[1], /*isDedicatedPiano=*/true);
+            }
+        }
+    }
+
+    bool usesDedicatedPiano(const InstrumentFxProfile& prof) const {
+        return isGrandPianoProfile(prof);
+    }
+
+    tsf* targetSynthForProfile(const InstrumentFxProfile& prof) const {
+        return isGrandPianoProfile(prof) ? pianoSynth : synth;
     }
 
     void rebuildShapedSequence(int sr) {
@@ -1825,6 +2316,10 @@ struct RealtimeMelodySynthEngine::Impl {
         if (synth) {
             dampChannelVoicesQuick(synth, 1, 0.22f, &modTracker);
             dampChannelVoicesQuick(synth, 3, 0.22f, &modTracker);
+        }
+        if (pianoSynth) {
+            dampChannelVoicesQuick(pianoSynth, 1, 0.22f, nullptr);
+            dampChannelVoicesQuick(pianoSynth, 3, 0.22f, nullptr);
         }
         activeSeqNotes.clear();
     }
@@ -1868,7 +2363,12 @@ void RealtimeMelodySynthEngine::setInstrument(int slot, const InstrumentFxProfil
         tsf_channel_note_off_all(impl_->synth, seqCh);
         impl_->modTracker.resetChannel(baseCh);
         impl_->modTracker.resetChannel(seqCh);
-        applySlotToChannels(impl_->synth, idx, profile);
+        applySlotToChannels(impl_->synth, idx, profile, /*isDedicatedPiano=*/false);
+    }
+    if (impl_->pianoSynth) {
+        tsf_channel_note_off_all(impl_->pianoSynth, baseCh);
+        tsf_channel_note_off_all(impl_->pianoSynth, seqCh);
+        applySlotToChannels(impl_->pianoSynth, idx, profile, /*isDedicatedPiano=*/true);
     }
     impl_->liveHeldKeys[idx].clear();
     impl_->lastLiveChordFrame[idx] = -1000000;
@@ -1911,8 +2411,16 @@ void RealtimeMelodySynthEngine::setSustainPedal(int slot, bool sustainOn, float 
         tsf_channel_set_sustain(impl_->synth, baseCh + 1, 0);
         if (!sustainOn) {
             const bool isStrings = isExpressiveSustaining(impl_->slotProfiles[idx]);
-            dampSustainingVoicesOnChannel(impl_->synth, baseCh, isStrings, &impl_->modTracker);
-            dampSustainingVoicesOnChannel(impl_->synth, baseCh + 1, isStrings, &impl_->modTracker);
+            dampSustainingVoicesOnChannel(impl_->synth, baseCh, isStrings, &impl_->modTracker, false);
+            dampSustainingVoicesOnChannel(impl_->synth, baseCh + 1, isStrings, &impl_->modTracker, false);
+        }
+    }
+    if (impl_->pianoSynth) {
+        tsf_channel_set_sustain(impl_->pianoSynth, baseCh, 0);
+        tsf_channel_set_sustain(impl_->pianoSynth, baseCh + 1, 0);
+        if (!sustainOn) {
+            dampSustainingVoicesOnChannel(impl_->pianoSynth, baseCh, false, nullptr, true);
+            dampSustainingVoicesOnChannel(impl_->pianoSynth, baseCh + 1, false, nullptr, true);
         }
     }
 }
@@ -1925,20 +2433,25 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
     const float vel = std::clamp(velocity, kMinSynthVelocity, kMaxSynthVelocity);
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->ensureSynthInitialized(sampleRate_);
-    if (impl_->synth) {
-        const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
+    const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
+    const bool usePiano = impl_->usesDedicatedPiano(prof);
+    tsf* targetSynth = impl_->targetSynthForProfile(prof);
+    if (targetSynth) {
         const ExpressiveMode exprMode = resolveExpressiveMode(prof);
         const bool isStrings = (exprMode != ExpressiveMode::NONE);
         const float softRelSec = resolveExpressiveReleaseSec(exprMode, false, 0.0f);
+        const float restrikeSustainSec = (usePiano && prof.sustainPedal)
+            ? std::min(resolvePianoSustainReleaseSec(key, prof.sustainDurationSec), 1.10f)
+            : prof.sustainDurationSec;
         releaseChannelKeyWithCustomSustain(
-            impl_->synth,
+            targetSynth,
             liveCh,
             key,
             prof.sustainPedal,
-            prof.sustainDurationSec,
+            restrikeSustainSec,
             isStrings,
             isStrings ? 0.95f : softRelSec,
-            &impl_->modTracker,
+            usePiano ? nullptr : &impl_->modTracker,
             /*quickDamp=*/false,
             exprMode
         );
@@ -1983,14 +2496,14 @@ void RealtimeMelodySynthEngine::liveNoteOn(int slot, int midiNote, float velocit
         held.push_back(key);
 
         triggerExpressiveChannelNoteOn(
-            impl_->synth,
+            targetSynth,
             liveCh,
             key,
             vel,
             prof,
             liveFlags,
             extraDelaySec,
-            &impl_->modTracker,
+            usePiano ? nullptr : &impl_->modTracker,
             nullptr,
             liveGlideSemitones
         );
@@ -2005,19 +2518,24 @@ void RealtimeMelodySynthEngine::liveNoteOff(int slot, int midiNote) {
     auto& held = impl_->liveHeldKeys[idx];
     held.erase(std::remove(held.begin(), held.end(), key), held.end());
     impl_->lastLiveKeyOffFrame[idx] = impl_->renderedLiveFrames;
-    if (impl_->synth) {
-        const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
+    const InstrumentFxProfile& prof = impl_->slotProfiles[idx];
+    const bool usePiano = impl_->usesDedicatedPiano(prof);
+    tsf* targetSynth = impl_->targetSynthForProfile(prof);
+    if (targetSynth) {
         const ExpressiveMode exprMode = resolveExpressiveMode(prof);
         const bool isStrings = (exprMode != ExpressiveMode::NONE);
+        const float sustainSec = (usePiano && prof.sustainPedal)
+            ? resolvePianoSustainReleaseSec(key, prof.sustainDurationSec)
+            : prof.sustainDurationSec;
         releaseChannelKeyWithCustomSustain(
-            impl_->synth,
+            targetSynth,
             liveCh,
             key,
             prof.sustainPedal,
-            prof.sustainDurationSec,
+            sustainSec,
             isStrings,
             resolveExpressiveReleaseSec(exprMode, false, 0.0f),
-            &impl_->modTracker,
+            usePiano ? nullptr : &impl_->modTracker,
             /*quickDamp=*/false,
             exprMode
         );
@@ -2035,6 +2553,11 @@ void RealtimeMelodySynthEngine::allNotesOff() {
                 tsf_channel_note_off_all(impl_->synth, ch);
                 impl_->modTracker.resetChannel(ch);
             }
+        }
+    }
+    if (impl_->pianoSynth) {
+        for (int ch = 0; ch < 4; ++ch) {
+            dampChannelVoicesQuick(impl_->pianoSynth, ch, 0.24f, nullptr);
         }
     }
     impl_->activeSeqNotes.clear();
@@ -2123,12 +2646,13 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
 
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->ensureSynthInitialized(sampleRate_);
-    if (!impl_->synth) {
+    if (!impl_->synth && !impl_->pianoSynth) {
         std::memset(outInterleavedLR, 0, sizeof(float) * static_cast<size_t>(numFrames) * 2);
         return;
     }
 
     constexpr int kSubChunk = 64;
+    float pianoChunk[kSubChunk * 2];
     int offset = 0;
     const int clickDuration = std::max(64, static_cast<int>(0.022f * sampleRate_)); // 22ms woodblock
 
@@ -2144,11 +2668,13 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
             for (auto it = impl_->activeSeqNotes.begin(); it != impl_->activeSeqNotes.end();) {
                 if (it->offFrame <= endFrame) {
                     const int slotIdx = (it->channel == 3) ? 1 : 0;
+                    tsf* noteSynth = it->usesPianoSynth ? impl_->pianoSynth : impl_->synth;
                     releaseExpressiveSeqNote(
-                        impl_->synth,
+                        noteSynth,
                         *it,
                         impl_->slotProfiles[slotIdx],
-                        &impl_->modTracker
+                        it->usesPianoSynth,
+                        it->usesPianoSynth ? nullptr : &impl_->modTracker
                     );
                     it = impl_->activeSeqNotes.erase(it);
                 } else {
@@ -2157,8 +2683,9 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
                             it->fpDuckRemainingDb,
                             160.0f * (static_cast<float>(step) / static_cast<float>(sampleRate_))
                         );
+                        tsf* noteSynth = it->usesPianoSynth ? impl_->pianoSynth : impl_->synth;
                         applyFortepianoVoiceAttenuation(
-                            impl_->synth,
+                            noteSynth,
                             it->channel,
                             it->midiNote,
                             it->hasPlayIndex,
@@ -2184,45 +2711,53 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
                     const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
                     const InstrumentFxProfile& prof = impl_->slotProfiles[slotIdx];
                     const bool isStrings = isExpressiveSustaining(prof);
+                    const bool usePiano = impl_->usesDedicatedPiano(prof);
+                    tsf* targetSynth = impl_->targetSynthForProfile(prof);
                     const int triggerFlags = canTriggerPreRolledCatchup
                         ? (ev.flags | kSynthFlagTightOnset)
                         : ev.flags;
-                    if (!isStrings) {
-                        releaseChannelKeyWithCustomSustain(
-                            impl_->synth,
+                    if (targetSynth) {
+                        if (!isStrings) {
+                            const float restrikeSustainSec = (usePiano && prof.sustainPedal)
+                                ? std::min(resolvePianoSustainReleaseSec(key, prof.sustainDurationSec), 1.10f)
+                                : prof.sustainDurationSec;
+                            releaseChannelKeyWithCustomSustain(
+                                targetSynth,
+                                seqCh,
+                                key,
+                                prof.sustainPedal,
+                                restrikeSustainSec,
+                                /*isStrings=*/false,
+                                0.0f
+                            );
+                        }
+                        unsigned int spawnedPlayIdx = 0;
+                        const bool spawnedOk = triggerExpressiveChannelNoteOn(
+                            targetSynth,
                             seqCh,
                             key,
-                            prof.sustainPedal,
-                            prof.sustainDurationSec,
-                            /*isStrings=*/false,
-                            0.0f
+                            vel,
+                            prof,
+                            triggerFlags,
+                            0.0f,
+                            usePiano ? nullptr : &impl_->modTracker,
+                            &spawnedPlayIdx,
+                            ev.glideFromSemitones
                         );
+                        const bool isFp = (triggerFlags & kSynthFlagFortepianoDuck) != 0;
+                        const int64_t scheduledOff = ev.startFrame + std::max<int64_t>(256, ev.durationFrames);
+                        impl_->activeSeqNotes.push_back(ActiveSeqNote{
+                            seqCh,
+                            key,
+                            std::max<int64_t>(curFrame + 256, scheduledOff),
+                            triggerFlags,
+                            std::max<int64_t>(curFrame, ev.startFrame) + static_cast<int64_t>(0.065 * sampleRate_),
+                            isFp ? 9.5f : 0.0f,
+                            spawnedOk,
+                            spawnedPlayIdx,
+                            usePiano
+                        });
                     }
-                    unsigned int spawnedPlayIdx = 0;
-                    const bool spawnedOk = triggerExpressiveChannelNoteOn(
-                        impl_->synth,
-                        seqCh,
-                        key,
-                        vel,
-                        prof,
-                        triggerFlags,
-                        0.0f,
-                        &impl_->modTracker,
-                        &spawnedPlayIdx,
-                        ev.glideFromSemitones
-                    );
-                    const bool isFp = (triggerFlags & kSynthFlagFortepianoDuck) != 0;
-                    const int64_t scheduledOff = ev.startFrame + std::max<int64_t>(256, ev.durationFrames);
-                    impl_->activeSeqNotes.push_back(ActiveSeqNote{
-                        seqCh,
-                        key,
-                        std::max<int64_t>(curFrame + 256, scheduledOff),
-                        triggerFlags,
-                        std::max<int64_t>(curFrame, ev.startFrame) + static_cast<int64_t>(0.065 * sampleRate_),
-                        isFp ? 9.5f : 0.0f,
-                        spawnedOk,
-                        spawnedPlayIdx
-                    });
                 }
                 ++impl_->nextSeqIndex;
             }
@@ -2313,11 +2848,13 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
                     nextTransport = 0;
                     for (const auto& active : impl_->activeSeqNotes) {
                         const int slotIdx = (active.channel == 3) ? 1 : 0;
+                        tsf* noteSynth = active.usesPianoSynth ? impl_->pianoSynth : impl_->synth;
                         releaseExpressiveSeqNote(
-                            impl_->synth,
+                            noteSynth,
                             active,
                             impl_->slotProfiles[slotIdx],
-                            &impl_->modTracker
+                            active.usesPianoSynth,
+                            active.usesPianoSynth ? nullptr : &impl_->modTracker
                         );
                     }
                     impl_->activeSeqNotes.clear();
@@ -2329,12 +2866,22 @@ void RealtimeMelodySynthEngine::renderInterleavedStereo(float* outInterleavedLR,
             transportFrame_.store(nextTransport, std::memory_order_relaxed);
         }
 
-        // Update delayed vibrato / pitch modulation before rendering this 64-frame block
-        impl_->modTracker.processSubChunk(impl_->synth, step);
-
-        // Render polyphonic SoundFont voices for this sub-chunk
-        tsf_render_float(impl_->synth, chunkPtr, step, 0);
-        sweepSilentVoices(impl_->synth);
+        // Render polyphonic SoundFont voices for this sub-chunk (base bank + dedicated Grand Piano)
+        if (impl_->synth) {
+            impl_->modTracker.processSubChunk(impl_->synth, step);
+            tsf_render_float(impl_->synth, chunkPtr, step, 0);
+            sweepSilentVoices(impl_->synth);
+        } else {
+            std::memset(chunkPtr, 0, sizeof(float) * static_cast<size_t>(step) * 2);
+        }
+        if (impl_->pianoSynth) {
+            tsf_render_float(impl_->pianoSynth, pianoChunk, step, 0);
+            sweepSilentVoices(impl_->pianoSynth);
+            impl_->pianoAcoustics.processInPlace(pianoChunk, step, impl_->slotProfiles[0].reverbSend);
+            for (int i = 0; i < step * 2; ++i) {
+                chunkPtr[i] += pianoChunk[i];
+            }
+        }
         impl_->renderedLiveFrames += step;
 
         // Mix crisp woodblock metronome click if active (post-dry, pre-limiter)
@@ -2386,14 +2933,21 @@ bool renderMelodySequenceToWav(
     }
 
     tsf* synth = cloneSharedSoundFontInstance();
-    if (!synth) {
+    tsf* pianoSynth = cloneSharedPianoSoundFontInstance();
+    if (!synth && !pianoSynth) {
         if (errMsg) *errMsg = "乐器音源尚未加载完成";
         return false;
     }
 
     const int sr = std::max(22050, outputSampleRate);
-    configureTsfInstance(synth, sr, primaryProfile, secondaryProfile);
+    if (synth) {
+        configureTsfInstance(synth, sr, primaryProfile, secondaryProfile, /*isDedicatedPiano=*/false);
+    }
+    if (pianoSynth) {
+        configureTsfInstance(pianoSynth, sr, primaryProfile, secondaryProfile, /*isDedicatedPiano=*/true);
+    }
     StudioStereoFxRack fxRack(sr);
+    PianoAcousticsStage pianoAcoustics(sr);
     StringsVoiceModTracker modTracker;
     bool hasSlot1Notes = false;
     for (const auto& n : notes) {
@@ -2401,6 +2955,13 @@ bool renderMelodySequenceToWav(
             hasSlot1Notes = true;
             break;
         }
+    }
+    const bool primaryUsesPiano = isGrandPianoProfile(primaryProfile);
+    const bool secondaryUsesPiano = hasSlot1Notes && isGrandPianoProfile(secondaryProfile);
+    if ((primaryUsesPiano || secondaryUsesPiano) && !pianoSynth) {
+        if (synth) tsf_close(synth);
+        if (errMsg) *errMsg = "三角钢琴音源未就绪: " + getGrandPianoLoadStatus();
+        return false;
     }
     const float chorusMix = hasSlot1Notes
         ? std::max(primaryProfile.chorusDepth, secondaryProfile.chorusDepth)
@@ -2419,12 +2980,18 @@ bool renderMelodySequenceToWav(
     }
 
     // Add natural studio release + custom sustain + reverb tail so final chord blooms naturally
-    float maxSustainTailSec = 1.6f;
+    float maxSustainTailSec = (primaryUsesPiano || secondaryUsesPiano) ? 3.8f : 1.6f;
     if (primaryProfile.sustainPedal) {
-        maxSustainTailSec = std::max(maxSustainTailSec, primaryProfile.sustainDurationSec + 0.65f);
+        const float pTail = primaryUsesPiano
+            ? resolvePianoSustainReleaseSec(36, primaryProfile.sustainDurationSec) + 0.90f
+            : primaryProfile.sustainDurationSec + 0.65f;
+        maxSustainTailSec = std::max(maxSustainTailSec, pTail);
     }
     if (hasSlot1Notes && secondaryProfile.sustainPedal) {
-        maxSustainTailSec = std::max(maxSustainTailSec, secondaryProfile.sustainDurationSec + 0.65f);
+        const float sTail = secondaryUsesPiano
+            ? resolvePianoSustainReleaseSec(36, secondaryProfile.sustainDurationSec) + 0.90f
+            : secondaryProfile.sustainDurationSec + 0.65f;
+        maxSustainTailSec = std::max(maxSustainTailSec, sTail);
     }
     maxSustainTailSec = std::clamp(maxSustainTailSec, 1.6f, 12.0f);
     const int64_t tailFrames = static_cast<int64_t>(sr * maxSustainTailSec);
@@ -2441,6 +3008,7 @@ bool renderMelodySequenceToWav(
 
     constexpr int kBlock = 64;
     std::vector<float> interleaved(kBlock * 2, 0.0f);
+    std::vector<float> pianoInterleaved(kBlock * 2, 0.0f);
 
     int64_t cursor = 0;
     int progressTick = 0;
@@ -2448,7 +3016,8 @@ bool renderMelodySequenceToWav(
         if (++progressTick % 256 == 0 && onProgress) {
             float p = 0.05f + 0.75f * (static_cast<float>(cursor) / static_cast<float>(totalFrames));
             if (!onProgress(p)) {
-                tsf_close(synth);
+                if (synth) tsf_close(synth);
+                if (pianoSynth) tsf_close(pianoSynth);
                 if (errMsg) *errMsg = "Cancelled";
                 return false;
             }
@@ -2460,11 +3029,13 @@ bool renderMelodySequenceToWav(
         for (auto it = activeNotes.begin(); it != activeNotes.end();) {
             if (it->offFrame <= endFrame) {
                 const InstrumentFxProfile& prof = (it->channel == 3) ? secondaryProfile : primaryProfile;
+                tsf* noteSynth = it->usesPianoSynth ? pianoSynth : synth;
                 releaseExpressiveSeqNote(
-                    synth,
+                    noteSynth,
                     *it,
                     prof,
-                    &modTracker
+                    it->usesPianoSynth,
+                    it->usesPianoSynth ? nullptr : &modTracker
                 );
                 it = activeNotes.erase(it);
             } else {
@@ -2473,8 +3044,9 @@ bool renderMelodySequenceToWav(
                         it->fpDuckRemainingDb,
                         160.0f * (static_cast<float>(step) / static_cast<float>(sr))
                     );
+                    tsf* noteSynth = it->usesPianoSynth ? pianoSynth : synth;
                     applyFortepianoVoiceAttenuation(
-                        synth,
+                        noteSynth,
                         it->channel,
                         it->midiNote,
                         it->hasPlayIndex,
@@ -2497,48 +3069,68 @@ bool renderMelodySequenceToWav(
                 const int key = std::clamp(ev.midiNote, 0, 127);
                 const float vel = std::clamp(ev.velocity, kMinSynthVelocity, kMaxSynthVelocity);
                 const bool isStrings = isExpressiveSustaining(prof);
-                if (!isStrings) {
-                    releaseChannelKeyWithCustomSustain(
-                        synth,
+                const bool usePiano = isGrandPianoProfile(prof);
+                tsf* targetSynth = usePiano ? pianoSynth : synth;
+                if (targetSynth) {
+                    if (!isStrings) {
+                        const float restrikeSustainSec = (usePiano && prof.sustainPedal)
+                            ? std::min(resolvePianoSustainReleaseSec(key, prof.sustainDurationSec), 1.10f)
+                            : prof.sustainDurationSec;
+                        releaseChannelKeyWithCustomSustain(
+                            targetSynth,
+                            seqCh,
+                            key,
+                            prof.sustainPedal,
+                            restrikeSustainSec,
+                            /*isStrings=*/false,
+                            0.0f
+                        );
+                    }
+                    unsigned int spawnedPlayIdx = 0;
+                    const bool spawnedOk = triggerExpressiveChannelNoteOn(
+                        targetSynth,
                         seqCh,
                         key,
-                        prof.sustainPedal,
-                        prof.sustainDurationSec,
-                        /*isStrings=*/false,
-                        0.0f
+                        vel,
+                        prof,
+                        ev.flags,
+                        0.0f,
+                        usePiano ? nullptr : &modTracker,
+                        &spawnedPlayIdx,
+                        ev.glideFromSemitones
                     );
+                    const bool isFp = (ev.flags & kSynthFlagFortepianoDuck) != 0;
+                    activeNotes.push_back(ActiveSeqNote{
+                        seqCh,
+                        key,
+                        ev.startFrame + std::max<int64_t>(256, ev.durationFrames),
+                        ev.flags,
+                        ev.startFrame + static_cast<int64_t>(0.065 * sr),
+                        isFp ? 9.5f : 0.0f,
+                        spawnedOk,
+                        spawnedPlayIdx,
+                        usePiano
+                    });
                 }
-                unsigned int spawnedPlayIdx = 0;
-                const bool spawnedOk = triggerExpressiveChannelNoteOn(
-                    synth,
-                    seqCh,
-                    key,
-                    vel,
-                    prof,
-                    ev.flags,
-                    0.0f,
-                    &modTracker,
-                    &spawnedPlayIdx,
-                    ev.glideFromSemitones
-                );
-                const bool isFp = (ev.flags & kSynthFlagFortepianoDuck) != 0;
-                activeNotes.push_back(ActiveSeqNote{
-                    seqCh,
-                    key,
-                    ev.startFrame + std::max<int64_t>(256, ev.durationFrames),
-                    ev.flags,
-                    ev.startFrame + static_cast<int64_t>(0.065 * sr),
-                    isFp ? 9.5f : 0.0f,
-                    spawnedOk,
-                    spawnedPlayIdx
-                });
             }
             ++nextIdx;
         }
 
-        modTracker.processSubChunk(synth, step);
-        tsf_render_float(synth, interleaved.data(), step, 0);
-        sweepSilentVoices(synth);
+        if (synth) {
+            modTracker.processSubChunk(synth, step);
+            tsf_render_float(synth, interleaved.data(), step, 0);
+            sweepSilentVoices(synth);
+        } else {
+            std::fill(interleaved.begin(), interleaved.begin() + step * 2, 0.0f);
+        }
+        if (pianoSynth) {
+            tsf_render_float(pianoSynth, pianoInterleaved.data(), step, 0);
+            sweepSilentVoices(pianoSynth);
+            pianoAcoustics.processInPlace(pianoInterleaved.data(), step, primaryProfile.reverbSend);
+            for (int i = 0; i < step * 2; ++i) {
+                interleaved[i] += pianoInterleaved[i];
+            }
+        }
         fxRack.processInPlace(
             interleaved.data(),
             step,
@@ -2557,7 +3149,8 @@ bool renderMelodySequenceToWav(
         cursor += step;
     }
 
-    tsf_close(synth);
+    if (synth) tsf_close(synth);
+    if (pianoSynth) tsf_close(pianoSynth);
 
     // Trim excess trailing near-silence (< -68 dBFS) at the very end while keeping natural decay
     int64_t trimEnd = totalFrames;

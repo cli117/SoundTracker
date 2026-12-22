@@ -115,6 +115,7 @@ object NativeAudioEngine {
     private const val INST_HQ5_ASSET_PATH = "models/inst_hq5_fp16weights.onnx"
     private const val HTDEMUCS_FT_ASSET_PATH = "models/htdemucs_ft_vocals_fp16weights.onnx"
     const val STUDIO_SOUNDFONT_ASSET_PATH = "soundfonts/studio_instruments.sf2"
+    const val GRAND_PIANO_SOUNDFONT_ASSET_PATH = "soundfonts/grand_piano.sf2"
 
     init {
         System.loadLibrary("onnxruntime")
@@ -241,6 +242,11 @@ object NativeAudioEngine {
         assetManager: AssetManager,
         assetPath: String
     ): Boolean
+    external fun nativeEnsureGrandPianoSoundFontLoaded(
+        assetManager: AssetManager,
+        assetPath: String
+    ): Boolean
+    external fun nativeGetGrandPianoLoadStatus(): String
     external fun nativeCreateMelodySynthEngine(sampleRate: Int): Long
     external fun nativeDestroyMelodySynthEngine(handle: Long)
     external fun nativeSynthSetInstrument(
@@ -514,8 +520,12 @@ object NativeAudioEngine {
 
     suspend fun ensureStudioSoundFontLoaded(context: Context): Boolean =
         withContext(Dispatchers.IO) {
-            nativeEnsureSoundFontLoaded(context.assets, STUDIO_SOUNDFONT_ASSET_PATH)
+            val baseOk = nativeEnsureSoundFontLoaded(context.assets, STUDIO_SOUNDFONT_ASSET_PATH)
+            val pianoOk = nativeEnsureGrandPianoSoundFontLoaded(context.assets, GRAND_PIANO_SOUNDFONT_ASSET_PATH)
+            baseOk && pianoOk
         }
+
+    fun grandPianoLoadStatus(): String = runCatching { nativeGetGrandPianoLoadStatus() }.getOrDefault("UNAVAILABLE")
 
     fun updateMelodySynthSequence(
         handle: Long,
@@ -567,6 +577,9 @@ object NativeAudioEngine {
     ): VocalSeparationOutcome = withContext(Dispatchers.Default) {
         if (!nativeEnsureSoundFontLoaded(context.assets, STUDIO_SOUNDFONT_ASSET_PATH)) {
             return@withContext VocalSeparationOutcome.Error("乐器采样音源加载失败")
+        }
+        if (!nativeEnsureGrandPianoSoundFontLoaded(context.assets, GRAND_PIANO_SOUNDFONT_ASSET_PATH)) {
+            return@withContext VocalSeparationOutcome.Error("三角钢琴音源加载失败: ${grandPianoLoadStatus()}")
         }
         val n = notes.size
         val starts = LongArray(n) { notes[it].startFrame }

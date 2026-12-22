@@ -200,7 +200,7 @@ class VocalInstrumentsIntegrationTest {
         assertTrue("SF2 pdta/phdr chunk must be present", phdrOffset > 0 && phdrSize >= 38 * 2)
 
         val presetCount = (phdrSize / 38) - 1
-        assertEquals(12, presetCount)
+        assertEquals(11, presetCount)
         val availablePresets = HashSet<Pair<Int, Int>>()
         for (i in 0 until presetCount) {
             val recOff = phdrOffset + i * 38
@@ -209,6 +209,7 @@ class VocalInstrumentsIntegrationTest {
             availablePresets.add(bankNum to presetNum)
         }
 
+        assertFalse(availablePresets.contains(0 to 0))
         assertTrue(availablePresets.contains(0 to 52))
         assertFalse(availablePresets.contains(0 to 53))
         assertFalse(availablePresets.contains(0 to 54))

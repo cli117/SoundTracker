@@ -15,11 +15,11 @@
    - **UI 与音频框架**：Jetpack Compose（`compose-bom:2024.10.01` + Material3 + `material-icons-extended`）、Media3 `ExoPlayer 1.5.0`、WorkManager `2.10.0`。
    - **Native C++17 / NDK**：`NDK 27.2.12479018`、`CMake 3.22.1`、目标 ABI 仅 `arm64-v8a` 与 `armeabi-v7a`；核心三方库含预编译 `ONNX Runtime`、`Rubber Band v4.0.0`（静态库）、`libmp3lame`（静态库）、`signalsmith-linear`（FFT）、`TinySoundFont`（`tsf.h`）。
 3. **执行与交付铁律**：
-   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~195 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 采样音色库，~7.7 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so` 因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**。
+   - **保护未入库本地大体积资产（严禁 `git clean -fdx`）**：仓库根目录下的 `.tools/`（本地 JDK 17 与 Android NDK）、`app/src/main/assets/models/*.onnx`（AI 分离模型权重，~186 MB）、`app/src/main/assets/soundfonts/grand_piano.sf2`（Salamander Grand Piano v3 Yamaha C5 无损 8 力度层真立体声三角钢琴，~327 MB）、`app/src/main/assets/soundfonts/studio_instruments.sf2`（定制 `GeneralUser GS` 其余 11 种采样音色库，~5.6 MB）及 `app/src/main/jniLibs/*/libonnxruntime.so`（~36 MB）因体积庞大已列入 `.gitignore`。**严禁删除、移动或执行会清理 ignored 文件的命令**（全新 `git clone` 环境下可通过 `./scripts/bootstrap_env.sh` 与 Gradle 前置 `syncBinaryAssets` 任务从最新 GitHub Release APK 自动无损补齐）。
    - **按指令决定是否安装真机与发布**：
      - 仅当用户要求安装到连接的手机/平板时执行 `adb install -r build/SoundTracker.apk`；若用户说明“只编译打包、不安装”，则只生成 `build/SoundTracker.apk`。
      - 未经用户明确要求，**不要擅自执行 `git commit`、`git push` 或 `./scripts/publish_release.sh` 发版**。
-   - **大文件导航规范**：核心源码体量较大（`MelodyStudioScreen.kt` ~11k 行、`StudioViewModel.kt` ~7.1k 行、`StaffScoreEngraver.kt` ~5.9k 行、`StudioScreen.kt` ~5.2k 行、`ArrangerScreen.kt` ~3.8k 行、`melody_synth.cpp` ~2.6k 行、`JianpuScoreEngraver.kt` ~1.9k 行、`JianpuNotationModel.kt` ~1.0k 行），修改前应优先用 `rg` 精准定位行号再分段读取，避免盲目整文件通读。
+   - **大文件导航规范**：核心源码体量较大（`MelodyStudioScreen.kt` ~11k 行、`StudioViewModel.kt` ~7.1k 行、`StaffScoreEngraver.kt` ~5.9k 行、`StudioScreen.kt` ~5.2k 行、`ArrangerScreen.kt` ~3.8k 行、`melody_synth.cpp` ~3.2k 行、`JianpuScoreEngraver.kt` ~1.9k 行、`JianpuNotationModel.kt` ~1.0k 行），修改前应优先用 `rg` 精准定位行号再分段读取，避免盲目整文件通读。
 
 ---
 
@@ -64,7 +64,7 @@
   - 覆盖全部 15 个五度圈大小调与中途转调、同小节临时升降还原号、增减时线与休止符展开、高低音点分层、同拍和弦叠排与重叠琶音规整、单/双行钢琴大谱表 `{`、连音/延音线/圆滑线、和弦/速度/力度记号及密集小节自动断行；`JianpuNotationModel.kt` 保持纯 Kotlin 以便 JVM 单测直接覆盖。
 - `melody/MelodyProjectRepository.kt`：版本化 `.stscore.json` 本地多项目存档管理、跨设备导入导出，以及防杀进程丢数据的实时防抖自动保存草稿（`__autosave_draft__`）。
 - `melody/KeyboardLayoutPreferences.kt`：通过 `SharedPreferences` 按 `(手机/平板 × 横竖屏 × 单/双排键盘)` 组合键独立持久化键盘高度、宽度占比、琴键宽度、八度滚动位置与双排折叠状态，以及防误触配置。
-- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`) 的低延迟双键盘槽实时发声（含温暖弦乐与人声合唱的 `ExpressiveMode` 柔起音、圆滑线滑音与尾音颤音表现力调制）、房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
+- `melody/MelodyRealtimePlayer.kt` + `cpp/melody_synth.cpp`：基于 `TinySoundFont` (`tsf.h`，已扩展 `tsf_load_memory_s16_nocopy` `mmap` 零拷贝直读、4 点 Catmull-Rom 三次插值与可控力度增益曲线) 的双 SoundFont 隔离合成引擎——三角钢琴独占 192 复音 `grand_piano.sf2`（Salamander Yamaha C5 8 力度层相位对齐真立体声、柔美力度映射、毛毡起音、音乐厅 3 段声学均衡与早期反射、高音区无止音余韵），其余 11 种乐器走 `studio_instruments.sf2`（含温暖弦乐与人声合唱的 `ExpressiveMode` 柔起音、圆滑线滑音与尾音颤音表现力调制）；统一支持房间/大厅混响、节拍器、任意进度 `seekTransport` 试听与离线 `.wav` 渲染。
 
 ### 4. 多轨切片与混剪工作台（`arranger/` + `ui/ArrangerScreen.kt` + `cpp/multi_track_mixer.cpp`）
 - `arranger/ArrangerModels.kt`：支持 1~10 条弹性音轨、双指缩放时间轴（`6 ~ 120 dp/s`）、中心指针分割、左右裁剪把手、跨轨拖拽磁吸、单段音量、`30` 步撤销重做，以及**可调余弦淡入/淡出系统**（默认 `2.0s`，支持单边最长达到片段完整时长、重叠淡化按比例归一化、`0.1s` 步进与动态滑块上限；底部检查器拆分为 `裁剪/位置`、`音量`、`淡入淡出` 独立子页签与精细弹窗，波形区同步绘制余弦衰减曲线）。
@@ -90,12 +90,21 @@
 
 ## 三、构建、单元测试、真机调试与发版命令
 
-### 1. 环境变量、编译与单元测试
-仓库自带本地 JDK 17（`.tools/jdk`）与 Android NDK（`.tools/android-ndk`，已在 `app/build.gradle.kts` 绑定 `ndkPath`）。每次执行 Gradle 命令前请先导出环境变量：
+### 1. 环境变量、新机免 Android Studio 引导、编译与单元测试
+全新 `git clone` 的机器（无需安装 Android Studio）只需先执行一次一键环境引导脚本，会自动下载官方 JDK 17（`.tools/jdk`）、Android NDK r27c（`.tools/android-ndk`）、Android SDK 命令行包（`android-35` / `build-tools;34.0.0` / `cmake;3.22.1` / `adb`），并从最新 GitHub Release APK 自动无损解包补齐 6 个未入库二进制资产（2 个 `.onnx` + 2 个 `.sf2` + 2 个 `libonnxruntime.so`）：
 
 ```bash
-export JAVA_HOME="/Users/bytedance/Documents/SoundTracker/.tools/jdk"
-export ANDROID_HOME="/Users/bytedance/Library/Android/sdk"
+# 全新机器一键补齐命令行工具链与 6 个二进制资产（可用 --check 仅检查状态）
+./scripts/bootstrap_env.sh
+```
+
+> **Gradle 自动补资产机制**：`app/build.gradle.kts` 已注册 `syncBinaryAssets` 前置任务（挂接在 `preBuild`、`merge*Assets`、`merge*JniLibFolders` 与 `test*UnitTest` 之前）。本机 6 个资产齐全时 `0ms` 跳过；若缺失则自动调用 `scripts/sync_binary_assets.py` 从最新 GitHub Release APK 零损补齐。
+
+每次执行 Gradle 命令前导出环境变量：
+
+```bash
+export JAVA_HOME="$PWD/.tools/jdk"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
 
 # 编译 Release 优化包（assembleRelease 会自动拷贝产物至 build/SoundTracker.apk）
 ./gradlew assembleRelease
@@ -104,10 +113,10 @@ export ANDROID_HOME="/Users/bytedance/Library/Android/sdk"
 ./gradlew testDebugUnitTest
 ```
 
-- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，完整包约 `262 MB`）。
+- **构建产物路径**：`build/SoundTracker.apk`（同 `app/build/outputs/apk/release/app-release.apk`，含无损三角钢琴音色库约 `587 MiB`）。
 - **签名说明**：`app/build.gradle.kts` 中 `release` 构建显式配置了 `signingConfig = signingConfigs.getByName("debug")`，既支持 `adb install -r` 直接覆盖安装，也保证本地安装与 OTA 差分更新包签名严格一致，**请勿擅自修改签名配置**。
 - **单元测试体系与约束**：
-  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`（共 9 个测试类）：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/JianpuScoreEngraverTest.kt`、`melody/StringsExpressionCompileTest.kt`、`melody/TieExtensionAndEngravingTest.kt`、`melody/VocalInstrumentsIntegrationTest.kt`、`melody/VoiceVolumeBalanceTest.kt`。
+  - 现有 JVM 单测位于 `app/src/test/java/com/soundtracker/app/`（共 12 个测试类）：`arranger/ArrangerFadeTest.kt`、`arranger/ArrangerGainTest.kt`、`arranger/ArrangerProjectRepositoryTest.kt`、`melody/CelestaIntegrationTest.kt`、`melody/FingeredBassIntegrationTest.kt`、`melody/GrandPianoIntegrationTest.kt`、`melody/JianpuScoreEngraverTest.kt`、`melody/RhythmicNotationSplitterTest.kt`、`melody/StringsExpressionCompileTest.kt`、`melody/TieExtensionAndEngravingTest.kt`、`melody/VocalInstrumentsIntegrationTest.kt`、`melody/VoiceVolumeBalanceTest.kt`。
   - `app/build.gradle.kts` **仅引入纯 `junit:junit:4.13.2`（无 Robolectric / Mockito）**，因此单测中调用 `org.json.JSONObject`、`android.net.Uri` 或 `android.content.Context` 会抛出 `Method ... not mocked`。新增核心算法（淡化、编排、指纹、表达式编译、调号/和弦推导等）应保持纯 Kotlin 无 Android 依赖，以便直接纳入 `testDebugUnitTest`。
 
 ### 2. 真机 / 平板连接与调试命令（仅在用户要求安装或调试时执行）

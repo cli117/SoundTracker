@@ -850,6 +850,34 @@ Java_com_soundtracker_app_dsp_NativeAudioEngine_nativeEnsureSoundFontLoaded(
     return JNI_TRUE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_soundtracker_app_dsp_NativeAudioEngine_nativeEnsureGrandPianoSoundFontLoaded(
+    JNIEnv* env,
+    jobject,
+    jobject jAssetManager,
+    jstring jAssetPath
+) {
+    if (soundtracker::isGrandPianoSoundFontReady()) return JNI_TRUE;
+    AAssetManager* mgr = AAssetManager_fromJava(env, jAssetManager);
+    std::string relPath = jstringToStd(env, jAssetPath);
+    std::string err;
+    if (!soundtracker::ensureGrandPianoSoundFontLoadedFromAssets(mgr, relPath, &err)) {
+        LOGE("nativeEnsureGrandPianoSoundFontLoaded failed: %s", err.c_str());
+        return JNI_FALSE;
+    }
+    LOGI("nativeEnsureGrandPianoSoundFontLoaded ready: %s", soundtracker::getGrandPianoLoadStatus().c_str());
+    return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_soundtracker_app_dsp_NativeAudioEngine_nativeGetGrandPianoLoadStatus(
+    JNIEnv* env,
+    jobject
+) {
+    const std::string status = soundtracker::getGrandPianoLoadStatus();
+    return env->NewStringUTF(status.c_str());
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_soundtracker_app_dsp_NativeAudioEngine_nativeCreateMelodySynthEngine(
     JNIEnv*,

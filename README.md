@@ -35,7 +35,7 @@
 - **C++ 采样级混音与合成 (`MultiTrackRealtimePlayer` + `multi_track_mixer.cpp`)**：底层采用 POSIX `pread` 无锁随机读取直推单路低延迟 `AudioTrack`，实时与离线同源支持完整余弦淡入/淡出曲线与零淡化防爆音微斜坡；点击 **`合成新音轨`** 离线混音并执行 `-0.2 dBTP` 真峰值防破音保护，自动回流至单曲工作台。
 
 ### 6. 乐器打谱与五线谱工坊（`乐器打谱` · C++ `TinySoundFont` 采样合成）
-- **12 种精选真实采样音色**：内置三角钢琴、温暖电钢、民谣吉他、指弹贝斯（实音低音谱表与下行和弦路由）、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯与 **人声合唱·啊**（弦乐与人声合唱均支持柔起音、圆滑线滑音与尾音颤音表现力合成）；支持房间/大厅混响与 `0.030s ~ 10.000s` 精确延音时长调节，生成的无损 `.wav` 旋律直接进入工作台音轨并可送入多轨剪辑叠混。
+- **12 种精选真实采样音色**：三角钢琴独立搭载 **Salamander Grand Piano v3（Yamaha C5）** 44.1 kHz / 16-bit 无损 8 力度层相位对齐真立体声采样库（`mmap` 零拷贝直读 + 4 点 Catmull-Rom 三次插值 + 柔和抒情触键映射与音乐厅声学均衡/早期反射）；其余 11 种乐器涵盖温暖电钢、民谣吉他、指弹贝斯（实音低音谱表与下行和弦路由）、管弦竖琴、钢片琴、八音盒、马林巴琴、温暖弦乐、长笛、萨克斯与 **人声合唱·啊**（弦乐与人声合唱均支持柔起音、圆滑线滑音与尾音颤音表现力合成）；支持房间/大厅混响与 `0.030s ~ 10.000s` 精确延音时长调节，生成的无损 `.wav` 旋律直接进入工作台音轨并可送入多轨剪辑叠混。
 - **步进打谱 + 实时弹录 + 防误触刮奏引擎**：
   - 支持单/双排独立键盘、自由调节键盘宽高与单键宽度，按设备与横竖屏布局（如手机竖屏双键盘、平板横屏单/双键盘）自动记忆恢复。
   - 内置 **保留顺滑刮奏（Glissando）的多档琴键防误触引擎**（`关 / 标准 / 强力`），支持黑键圆角补偿、刮奏同层导轨（白刮白/黑键五声刮奏）、实时弹录极短邻键擦音过滤与弹录期间八度条自动防误移。
@@ -55,9 +55,12 @@
 
 ## 编译、测试与安装
 
-> **本地离线资产说明**：仓库已通过 `.gitignore` 忽略体积超过 200 MB 的本地离线资产（`.tools/` 本地 JDK 17 与 Android NDK、`app/src/main/assets/models/*.onnx` AI 模型、`app/src/main/assets/soundfonts/studio_instruments.sf2` 采样音色库及 `app/src/main/jniLibs/*/libonnxruntime.so`）。完整源码开发准则与模块说明见 [`AGENTS.md`](AGENTS.md)。
+> **免 Android Studio 自动补齐环境与离线资产**：仓库通过 `.gitignore` 忽略体积较大的本地二进制文件（`.tools/` 本地 JDK 17 与 Android NDK、`app/src/main/assets/models/*.onnx` AI 模型、`app/src/main/assets/soundfonts/*.sf2` 采样音色库及 `app/src/main/jniLibs/*/libonnxruntime.so`）。全新 `git clone` 后无需安装 Android Studio 或手动拷贝文件：运行 `./scripts/bootstrap_env.sh` 即可自动准备命令行工具链并从最新 GitHub Release APK 无损补齐全部 6 个二进制资产；后续执行 `./gradlew assembleRelease` 或 `./gradlew testDebugUnitTest` 时也会自动检测并按需补齐缺失资产。完整开发准则与模块说明见 [`AGENTS.md`](AGENTS.md)。
 
 ```bash
+# 全新机器一键配置命令行环境与二进制资产（已配置时自动跳过）
+./scripts/bootstrap_env.sh
+
 export JAVA_HOME="$PWD/.tools/jdk"
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 
@@ -70,3 +73,8 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 # 覆盖安装到已连接的 Android 手机 / 平板
 "$ANDROID_HOME/platform-tools/adb" install -r build/SoundTracker.apk
 ```
+
+## 开源音色与三方库致谢
+
+- **Salamander Grand Piano v3 (Yamaha C5)** by Alexander Holm — licensed under [CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/)（三角钢琴独立采样音源 `grand_piano.sf2`）
+- **GeneralUser GS** by S. Christian Collins — licensed under the GeneralUser GS License v2.0（其余 11 种乐器采样音源 `studio_instruments.sf2`）
